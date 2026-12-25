@@ -18,7 +18,8 @@ use thermo_custodian::{
     GIT_HEAD_UNBORN_OR_UNAVAILABLE, HostResourceProbe, IncidentArchiveInput, IncidentKind,
     IncidentManifest, LocalProcessInspector, MOCK_HOST_PROBE_KIND, MockHostResourceProbe,
     NewAttemptHistoryEvent, PRODUCTION_HOST_PROBE_KIND, PreregCustodian, ProbeMeasurementInput,
-    RuntimeProbeHarness, ScopedPathAuditor, SealRequest, SettleRequest, SettledReceipt,
+    ReturnsAccessToken, RuntimeProbeHarness, ScopedPathAuditor, SealRequest, SettleRequest,
+    SettledReceipt,
     TrialsLedger, V6_P0_8_CLOSURE_RECEIPT_FILE, V6_P0_8_CLOSURE_RECEIPT_SHA256,
     WindowsHostResourceProbe, compute_source_tree_merkle_sha256, resolve_git_head, sha256_file,
     sha256_hex, validate_probe_kind, write_incident_manifest,
@@ -212,6 +213,21 @@ fn write_clean_report(
     Ok(p)
 }
 
+fn read_clean_dated_auditor(
+    custodian: &PreregCustodian,
+    token: &ReturnsAccessToken,
+    data_dir: &Path,
+) -> Result<ScopedPathAuditor, Box<dyn std::error::Error>> {
+    fs::create_dir_all(data_dir)?;
+    let f = data_dir.join("returns_dated_2021.csv");
+    if !f.exists() {
+        fs::write(&f, b"date,ret\n2010-06-01,0.001\n2021-12-31,0.002\n")?;
+    }
+    let mut auditor = ScopedPathAuditor::new_for_token(vec![data_dir.to_path_buf()], token)?;
+    let _ = custodian.open_forward_returns(token, &mut auditor, &f)?;
+    Ok(auditor)
+}
+
 #[test]
 fn default_attempt_history_constant_and_config_default() -> TestResult {
     assert_eq!(
@@ -307,8 +323,8 @@ fn repair1_economic_fail_settles_cleanly_not_forensic_hold_and_blocks_reseal() -
             trading_days_evaluated: 2800,
             max_daily_nav_conservation_error: 1e-13,
             nav_tolerance: 1e-10,
-            admm_max_residual: 2e-12,
-            admm_tolerance: 1e-11,
+            admm_max_residual: Some(2e-12),
+            admm_tolerance: Some(1e-11),
             max_date_observed_utc: opened.max_date_observed_utc,
             scope_max_date_utc: scope_max,
             report_artifact_path: report_path,
@@ -536,7 +552,7 @@ fn repair1_clean_economic_pass_and_individual_kill_switches() -> TestResult {
     })?;
     assert!((computed - 1.25).abs() < 1e-12);
 
-    let auditor = ScopedPathAuditor::new(vec![data_dir])?;
+    let auditor = read_clean_dated_auditor(&custodian, &token, &data_dir)?;
     let acc = CheckedFixedPointAccumulator::new(0);
     let report_path = write_clean_report(&temp, "k2_pass_report.md")?;
     let proof = RuntimeProbeHarness::measure_and_seal(
@@ -547,8 +563,8 @@ fn repair1_clean_economic_pass_and_individual_kill_switches() -> TestResult {
             trading_days_evaluated: 2500,
             max_daily_nav_conservation_error: 0.0,
             nav_tolerance: 1e-10,
-            admm_max_residual: 1e-12,
-            admm_tolerance: 1e-11,
+            admm_max_residual: Some(1e-12),
+            admm_tolerance: Some(1e-11),
             max_date_observed_utc: utc(2021, 12, 31, 20, 0, 0)?,
             scope_max_date_utc: scope_max,
             report_artifact_path: report_path,
@@ -994,7 +1010,7 @@ fn repair4_live_windows_host_resource_probe_clean_and_leaked_child_detection() -
         &inspector,
     )?;
 
-    let auditor = ScopedPathAuditor::new(vec![data_dir])?;
+    let auditor = read_clean_dated_auditor(&custodian, &token, &data_dir)?;
     let acc = CheckedFixedPointAccumulator::new(0);
     let report_path = write_clean_report(&temp, "live_child_report.md")?;
 
@@ -1007,8 +1023,8 @@ fn repair4_live_windows_host_resource_probe_clean_and_leaked_child_detection() -
             trading_days_evaluated: 100,
             max_daily_nav_conservation_error: 0.0,
             nav_tolerance: 1e-10,
-            admm_max_residual: 1e-13,
-            admm_tolerance: 1e-11,
+            admm_max_residual: Some(1e-13),
+            admm_tolerance: Some(1e-11),
             max_date_observed_utc: utc(2021, 12, 31, 12, 0, 0)?,
             scope_max_date_utc: scope_max,
             report_artifact_path: report_path,
@@ -1240,7 +1256,7 @@ fn repair4_checked_fixed_point_overflow_causes_forensic_hold() -> TestResult {
     let token =
         custodian.mark_returns_touched("att-ovf-1", utc(2025, 12, 24, 18, 3, 0)?, &inspector)?;
 
-    let auditor = ScopedPathAuditor::new(vec![data_dir])?;
+    let auditor = read_clean_dated_auditor(&custodian, &token, &data_dir)?;
     let report_path = write_clean_report(&temp, "ovf_report.md")?;
     let proof = RuntimeProbeHarness::measure_and_seal(
         &ProbeMeasurementInput {
@@ -1250,8 +1266,8 @@ fn repair4_checked_fixed_point_overflow_causes_forensic_hold() -> TestResult {
             trading_days_evaluated: 500,
             max_daily_nav_conservation_error: 0.0,
             nav_tolerance: 1e-10,
-            admm_max_residual: 0.0,
-            admm_tolerance: 1e-11,
+            admm_max_residual: Some(0.0),
+            admm_tolerance: Some(1e-11),
             max_date_observed_utc: utc(2021, 12, 31, 12, 0, 0)?,
             scope_max_date_utc: scope_max,
             report_artifact_path: report_path,
@@ -1377,8 +1393,8 @@ fn repair4_scoped_path_auditor_blocks_2026_holdout_and_out_of_root_triggers_hold
             trading_days_evaluated: 500,
             max_daily_nav_conservation_error: 0.0,
             nav_tolerance: 1e-10,
-            admm_max_residual: 0.0,
-            admm_tolerance: 1e-11,
+            admm_max_residual: Some(0.0),
+            admm_tolerance: Some(1e-11),
             max_date_observed_utc: utc(2021, 12, 31, 12, 0, 0)?,
             scope_max_date_utc: scope_max,
             report_artifact_path: report_path,
@@ -1495,7 +1511,7 @@ fn repair4_date_2026_rejected_at_seal_read_and_settlement() -> TestResult {
     // 3. Even if caller passes a forged pre-2026 max_date_observed_utc into proof harness after
     //    the file scan caught 2026-01-02, date_ceiling_ok MUST remain false -> AbortedForensicHold!
     let acc = CheckedFixedPointAccumulator::new(0);
-    let report_path = write_clean_report(&temp, "date_2026_report.md")?;
+    let report_path = write_clean_report(&temp, "date_ceiling_report.md")?;
     let proof = RuntimeProbeHarness::measure_and_seal(
         &ProbeMeasurementInput {
             program_id: "THERMO_V7".to_owned(),
@@ -1504,8 +1520,8 @@ fn repair4_date_2026_rejected_at_seal_read_and_settlement() -> TestResult {
             trading_days_evaluated: 100,
             max_daily_nav_conservation_error: 0.0,
             nav_tolerance: 1e-10,
-            admm_max_residual: 0.0,
-            admm_tolerance: 1e-11,
+            admm_max_residual: Some(0.0),
+            admm_tolerance: Some(1e-11),
             max_date_observed_utc: utc(2025, 12, 31, 0, 0, 0)?,
             scope_max_date_utc: scope_max,
             report_artifact_path: report_path,
@@ -1586,7 +1602,7 @@ fn repair5_forensic_incident_manifest_verifies_exe_git_head_sources_ledgers_and_
     let token =
         custodian.mark_returns_touched("att-inc-1", utc(2025, 12, 24, 21, 3, 0)?, &inspector)?;
 
-    let auditor = ScopedPathAuditor::new(vec![data_dir])?;
+    let auditor = read_clean_dated_auditor(&custodian, &token, &data_dir)?;
     let acc = CheckedFixedPointAccumulator::new(0);
     let report_path = write_clean_report(&temp, "inc_report.md")?;
 
@@ -1599,8 +1615,8 @@ fn repair5_forensic_incident_manifest_verifies_exe_git_head_sources_ledgers_and_
             trading_days_evaluated: 500,
             max_daily_nav_conservation_error: 1e-4,
             nav_tolerance: 1e-10,
-            admm_max_residual: 0.0,
-            admm_tolerance: 1e-11,
+            admm_max_residual: Some(0.0),
+            admm_tolerance: Some(1e-11),
             max_date_observed_utc: utc(2021, 12, 31, 12, 0, 0)?,
             scope_max_date_utc: scope_max,
             report_artifact_path: report_path,
@@ -1876,7 +1892,6 @@ fn repair1_and_4_integrity_breaches_admm_missing_report_nan_and_proof_mismatch_t
     fs::create_dir_all(&data_dir)?;
     let scope_max = utc(2021, 12, 31, 23, 59, 59)?;
 
-    let auditor = ScopedPathAuditor::new(vec![data_dir])?;
     let acc = CheckedFixedPointAccumulator::new(0);
     let valid_report = write_clean_report(&temp, "valid_matrix.md")?;
 
@@ -1909,6 +1924,7 @@ fn repair1_and_4_integrity_breaches_admm_missing_report_nan_and_proof_mismatch_t
             &inspector,
         )?;
         let tok = cust.mark_returns_touched("att-admm", utc(2025, 12, 24, 1, 3, 0)?, &inspector)?;
+        let auditor = read_clean_dated_auditor(&cust, &tok, &data_dir)?;
         let proof = RuntimeProbeHarness::measure_and_seal(
             &ProbeMeasurementInput {
                 program_id: "THERMO_V7".to_owned(),
@@ -1917,8 +1933,8 @@ fn repair1_and_4_integrity_breaches_admm_missing_report_nan_and_proof_mismatch_t
                 trading_days_evaluated: 500,
                 max_daily_nav_conservation_error: 0.0,
                 nav_tolerance: 1e-10,
-                admm_max_residual: 5e-10,
-                admm_tolerance: 1e-11,
+                admm_max_residual: Some(5e-10),
+                admm_tolerance: Some(1e-11),
                 max_date_observed_utc: utc(2021, 12, 31, 12, 0, 0)?,
                 scope_max_date_utc: scope_max,
                 report_artifact_path: valid_report.clone(),
@@ -1985,6 +2001,7 @@ fn repair1_and_4_integrity_breaches_admm_missing_report_nan_and_proof_mismatch_t
             &inspector,
         )?;
         let tok = cust.mark_returns_touched("att-rep", utc(2025, 12, 24, 2, 3, 0)?, &inspector)?;
+        let auditor = read_clean_dated_auditor(&cust, &tok, &data_dir)?;
         let proof = RuntimeProbeHarness::measure_and_seal(
             &ProbeMeasurementInput {
                 program_id: "THERMO_V7".to_owned(),
@@ -1993,8 +2010,8 @@ fn repair1_and_4_integrity_breaches_admm_missing_report_nan_and_proof_mismatch_t
                 trading_days_evaluated: 500,
                 max_daily_nav_conservation_error: 0.0,
                 nav_tolerance: 1e-10,
-                admm_max_residual: 0.0,
-                admm_tolerance: 1e-11,
+                admm_max_residual: Some(0.0),
+                admm_tolerance: Some(1e-11),
                 max_date_observed_utc: utc(2021, 12, 31, 12, 0, 0)?,
                 scope_max_date_utc: scope_max,
                 report_artifact_path: temp.path().join("reports").join("does_not_exist.md"),
@@ -2051,6 +2068,7 @@ fn repair1_and_4_integrity_breaches_admm_missing_report_nan_and_proof_mismatch_t
             &inspector,
         )?;
         let tok = cust.mark_returns_touched("att-nan", utc(2025, 12, 24, 3, 3, 0)?, &inspector)?;
+        let auditor = read_clean_dated_auditor(&cust, &tok, &data_dir)?;
         let proof = RuntimeProbeHarness::measure_and_seal(
             &ProbeMeasurementInput {
                 program_id: "THERMO_V7".to_owned(),
@@ -2059,8 +2077,8 @@ fn repair1_and_4_integrity_breaches_admm_missing_report_nan_and_proof_mismatch_t
                 trading_days_evaluated: 500,
                 max_daily_nav_conservation_error: 0.0,
                 nav_tolerance: 1e-10,
-                admm_max_residual: 0.0,
-                admm_tolerance: 1e-11,
+                admm_max_residual: Some(0.0),
+                admm_tolerance: Some(1e-11),
                 max_date_observed_utc: utc(2021, 12, 31, 12, 0, 0)?,
                 scope_max_date_utc: scope_max,
                 report_artifact_path: valid_report.clone(),
@@ -2125,6 +2143,7 @@ fn repair1_and_4_integrity_breaches_admm_missing_report_nan_and_proof_mismatch_t
             &inspector,
         )?;
         let tok = cust.mark_returns_touched("att-real", utc(2025, 12, 24, 4, 3, 0)?, &inspector)?;
+        let auditor = read_clean_dated_auditor(&cust, &tok, &data_dir)?;
         let wrong_proof = RuntimeProbeHarness::measure_and_seal(
             &ProbeMeasurementInput {
                 program_id: "THERMO_V7".to_owned(),
@@ -2133,8 +2152,8 @@ fn repair1_and_4_integrity_breaches_admm_missing_report_nan_and_proof_mismatch_t
                 trading_days_evaluated: 500,
                 max_daily_nav_conservation_error: 0.0,
                 nav_tolerance: 1e-10,
-                admm_max_residual: 0.0,
-                admm_tolerance: 1e-11,
+                admm_max_residual: Some(0.0),
+                admm_tolerance: Some(1e-11),
                 max_date_observed_utc: utc(2021, 12, 31, 12, 0, 0)?,
                 scope_max_date_utc: scope_max,
                 report_artifact_path: valid_report,
@@ -2338,7 +2357,7 @@ fn settled_receipt_verify_integrity_catches_digest_verdict_and_snapshot_tamperin
     )?;
     let tok = cust.mark_returns_touched("att-rcpt-1", utc(2025, 12, 24, 7, 3, 0)?, &inspector)?;
 
-    let auditor = ScopedPathAuditor::new(vec![data_dir])?;
+    let auditor = read_clean_dated_auditor(&cust, &tok, &data_dir)?;
     let acc = CheckedFixedPointAccumulator::new(0);
     let report_path = write_clean_report(&temp, "receipt_verify_report.md")?;
     let proof = RuntimeProbeHarness::measure_and_seal(
@@ -2349,8 +2368,8 @@ fn settled_receipt_verify_integrity_catches_digest_verdict_and_snapshot_tamperin
             trading_days_evaluated: 1200,
             max_daily_nav_conservation_error: 1e-13,
             nav_tolerance: 1e-10,
-            admm_max_residual: 1e-12,
-            admm_tolerance: 1e-11,
+            admm_max_residual: Some(1e-12),
+            admm_tolerance: Some(1e-11),
             max_date_observed_utc: utc(2021, 12, 31, 12, 0, 0)?,
             scope_max_date_utc: scope_max,
             report_artifact_path: report_path,
@@ -2368,7 +2387,7 @@ fn settled_receipt_verify_integrity_catches_digest_verdict_and_snapshot_tamperin
     assert!(snap.admm_residual_ok());
     assert!(snap.date_ceiling_ok());
     assert_eq!(snap.sealed_or_holdout_paths_touched(), 0);
-    assert_eq!(snap.opened_file_count(), 0);
+    assert_eq!(snap.opened_file_count(), 1);
     assert_eq!(snap.active_child_processes(), 0);
     assert_eq!(snap.probe_kind(), MOCK_HOST_PROBE_KIND);
     assert!(snap.require_production_probe().is_err());
@@ -2606,7 +2625,7 @@ fn p1_1_thresholds_tampering_at_settlement_triggers_forensic_hold_and_incident_m
     )?;
     let token = cust.mark_returns_touched("att-p1-1", utc(2025, 12, 24, 9, 4, 0)?, &inspector)?;
 
-    let auditor = ScopedPathAuditor::new(vec![data_dir])?;
+    let auditor = read_clean_dated_auditor(&cust, &token, &data_dir)?;
     let acc = CheckedFixedPointAccumulator::new(0);
     let report_path = write_clean_report(&temp, "p1_1_report.md")?;
     let proof = RuntimeProbeHarness::measure_and_seal(
@@ -2617,8 +2636,8 @@ fn p1_1_thresholds_tampering_at_settlement_triggers_forensic_hold_and_incident_m
             trading_days_evaluated: 500,
             max_daily_nav_conservation_error: 0.0,
             nav_tolerance: 1e-10,
-            admm_max_residual: 0.0,
-            admm_tolerance: 1e-11,
+            admm_max_residual: Some(0.0),
+            admm_tolerance: Some(1e-11),
             max_date_observed_utc: utc(2021, 12, 31, 12, 0, 0)?,
             scope_max_date_utc: scope_max,
             report_artifact_path: report_path,
@@ -2798,7 +2817,7 @@ fn p1_2_rank1_monthly_turnover_boundary_and_new_typed_gates_with_non_finite_hold
     )?;
     let tok =
         cust.mark_returns_touched("att-p1-2-nan", utc(2025, 12, 24, 9, 13, 0)?, &inspector)?;
-    let auditor = ScopedPathAuditor::new(vec![data_dir])?;
+    let auditor = read_clean_dated_auditor(&cust, &tok, &data_dir)?;
     let acc = CheckedFixedPointAccumulator::new(0);
     let report_path = write_clean_report(&temp, "p1_2_report.md")?;
     let proof = RuntimeProbeHarness::measure_and_seal(
@@ -2809,8 +2828,8 @@ fn p1_2_rank1_monthly_turnover_boundary_and_new_typed_gates_with_non_finite_hold
             trading_days_evaluated: 500,
             max_daily_nav_conservation_error: 0.0,
             nav_tolerance: 1e-10,
-            admm_max_residual: 0.0,
-            admm_tolerance: 1e-11,
+            admm_max_residual: Some(0.0),
+            admm_tolerance: Some(1e-11),
             max_date_observed_utc: utc(2021, 12, 31, 12, 0, 0)?,
             scope_max_date_utc: scope_max,
             report_artifact_path: report_path,
@@ -3442,7 +3461,7 @@ fn p1_4_probe_kind_enforced_in_preflight_proof_settlement_and_receipt() -> TestR
     )?;
     let tok = cust.mark_returns_touched("att-probe-1", utc(2025, 12, 24, 14, 4, 0)?, &inspector)?;
 
-    let auditor = ScopedPathAuditor::new(vec![data_dir])?;
+    let auditor = read_clean_dated_auditor(&cust, &tok, &data_dir)?;
     let acc = CheckedFixedPointAccumulator::new(0);
     let report_path = write_clean_report(&temp, "p1_4_probe_report.md")?;
 
@@ -3456,8 +3475,8 @@ fn p1_4_probe_kind_enforced_in_preflight_proof_settlement_and_receipt() -> TestR
             trading_days_evaluated: 500,
             max_daily_nav_conservation_error: 0.0,
             nav_tolerance: 1e-10,
-            admm_max_residual: 0.0,
-            admm_tolerance: 1e-11,
+            admm_max_residual: Some(0.0),
+            admm_tolerance: Some(1e-11),
             max_date_observed_utc: utc(2021, 12, 31, 12, 0, 0)?,
             scope_max_date_utc: scope_max,
             report_artifact_path: report_path.clone(),
@@ -3483,8 +3502,8 @@ fn p1_4_probe_kind_enforced_in_preflight_proof_settlement_and_receipt() -> TestR
             trading_days_evaluated: 500,
             max_daily_nav_conservation_error: 0.0,
             nav_tolerance: 1e-10,
-            admm_max_residual: 0.0,
-            admm_tolerance: 1e-11,
+            admm_max_residual: Some(0.0),
+            admm_tolerance: Some(1e-11),
             max_date_observed_utc: utc(2021, 12, 31, 12, 0, 0)?,
             scope_max_date_utc: scope_max,
             report_artifact_path: report_path,
@@ -3849,7 +3868,7 @@ fn review_fix4_abort_forbids_overwriting_settled_and_replay_verifies_identity_ki
     )?;
     let tok_s =
         cust_s.mark_returns_touched("att-fix4-s", utc(2025, 12, 24, 17, 3, 0)?, &inspector)?;
-    let auditor = ScopedPathAuditor::new(vec![data_dir])?;
+    let auditor = read_clean_dated_auditor(&cust_s, &tok_s, &data_dir)?;
     let acc = CheckedFixedPointAccumulator::new(0);
     let report_path = write_clean_report(&temp, "fix4_settled.md")?;
     let proof_s = RuntimeProbeHarness::measure_and_seal(
@@ -3860,8 +3879,8 @@ fn review_fix4_abort_forbids_overwriting_settled_and_replay_verifies_identity_ki
             trading_days_evaluated: 500,
             max_daily_nav_conservation_error: 0.0,
             nav_tolerance: 1e-10,
-            admm_max_residual: 0.0,
-            admm_tolerance: 1e-11,
+            admm_max_residual: Some(0.0),
+            admm_tolerance: Some(1e-11),
             max_date_observed_utc: utc(2021, 12, 31, 12, 0, 0)?,
             scope_max_date_utc: scope_2021,
             report_artifact_path: report_path,
@@ -4130,7 +4149,7 @@ fn review_fix6_k2_seal_rejects_k3_scoped_proof_at_settlement() -> TestResult {
     )?;
     let tok = cust.mark_returns_touched("att-fix6-k2", utc(2025, 12, 24, 18, 3, 0)?, &inspector)?;
 
-    let auditor = ScopedPathAuditor::new(vec![data_dir])?;
+    let auditor = read_clean_dated_auditor(&cust, &tok, &data_dir)?;
     let acc = CheckedFixedPointAccumulator::new(0);
     let report_path = write_clean_report(&temp, "fix6_k3_proof.md")?;
     // Proof measured cleanly on K3 dates (2024-05-08 <= 2025-12-31), passes check_all_clean(),
@@ -4143,8 +4162,8 @@ fn review_fix6_k2_seal_rejects_k3_scoped_proof_at_settlement() -> TestResult {
             trading_days_evaluated: 500,
             max_daily_nav_conservation_error: 0.0,
             nav_tolerance: 1e-10,
-            admm_max_residual: 0.0,
-            admm_tolerance: 1e-11,
+            admm_max_residual: Some(0.0),
+            admm_tolerance: Some(1e-11),
             max_date_observed_utc: utc(2024, 5, 8, 12, 0, 0)?,
             scope_max_date_utc: scope_k3,
             report_artifact_path: report_path,
@@ -4676,6 +4695,437 @@ fn p1_a_crash_between_ledger_append_and_state_write_blocks_remint() -> TestResul
     assert!(
         matches!(remint, Err(CustodianError::PostReturnResealForbidden { .. })),
         "expected PostReturnResealForbidden after crash window, got {remint:?}"
+    );
+    Ok(())
+}
+
+// ============================================================================
+// CP12 Commit 3 — P1-B Auditor Binding, Undated Read Taint, Optional ADMM & Beta
+// ============================================================================
+
+#[test]
+fn p1_b_settlement_with_no_read_fails_closed_to_forensic_hold() -> TestResult {
+    let temp = TempTestDir::new("p1_b_no_read")?;
+    let inspector = LocalProcessInspector::new("test-p1b-noread");
+    let mock_host = MockHostResourceProbe::clean(8 * 1024 * 1024 * 1024);
+    let scope_2021 = utc(2021, 12, 31, 23, 59, 59)?;
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&data_dir)?;
+
+    let cfg = make_config(&temp, "THERMO_CORE", "P1B_NOREAD", "ledger_nr", &inspector);
+    let mut cust = PreregCustodian::seal_or_reseal(
+        cfg,
+        &SealRequest {
+            attempt_id: "att-p1b-nr".to_owned(),
+            prereg_sha256: dummy_sha("p1b_nr"),
+            data_domain: isolated_domain("p1b_nr", "2021-12-31"),
+            thresholds: EconomicThresholds::beta_trend_carry_charter(),
+            scope_max_date_utc: scope_2021,
+            now_utc: utc(2025, 12, 26, 6, 0, 0)?,
+        },
+        &mock_host,
+        &inspector,
+    )?;
+    let _ = cust.register_all_candidates_pre_return(
+        &clean_candidates()[..1],
+        utc(2025, 12, 26, 6, 1, 0)?,
+        &inspector,
+    )?;
+    cust.arm_single_evaluation(
+        &ArmRequest {
+            one_shot_nonce: "nonce-p1b-noread-1234567890".to_owned(),
+            now_utc: utc(2025, 12, 26, 6, 2, 0)?,
+        },
+        &inspector,
+    )?;
+    let tok = cust.mark_returns_touched("att-p1b-nr", utc(2025, 12, 26, 6, 3, 0)?, &inspector)?;
+
+    // Bound auditor that performed ZERO dated reads -> P1-B MUST fail closed unconditionally!
+    let auditor = ScopedPathAuditor::new_for_token(vec![data_dir], &tok)?;
+    let acc = CheckedFixedPointAccumulator::new(0);
+    let report_path = write_clean_report(&temp, "p1b_noread.md")?;
+    let proof = RuntimeProbeHarness::measure_and_seal(
+        &ProbeMeasurementInput {
+            program_id: "THERMO_CORE".to_owned(),
+            panel_id: "P1B_NOREAD".to_owned(),
+            attempt_id: "att-p1b-nr".to_owned(),
+            trading_days_evaluated: 500,
+            max_daily_nav_conservation_error: 0.0,
+            nav_tolerance: 1e-10,
+            admm_max_residual: None,
+            admm_tolerance: None,
+            max_date_observed_utc: utc(2021, 12, 31, 12, 0, 0)?,
+            scope_max_date_utc: scope_2021,
+            report_artifact_path: report_path,
+            measured_utc: utc(2025, 12, 26, 6, 4, 0)?,
+        },
+        &auditor,
+        &acc,
+        &mock_host,
+    )?;
+    assert!(!proof.snapshot().date_ceiling_ok());
+    let err = cust.settle_evaluation(
+        tok,
+        &proof,
+        &clean_economics(),
+        &EconomicThresholds::beta_trend_carry_charter(),
+        &SettleRequest {
+            receipt_out_path: temp.path().join("receipts").join("p1b_nr.json"),
+            summary: "No-read settlement attempt".to_owned(),
+            now_utc: utc(2025, 12, 26, 6, 5, 0)?,
+        },
+        &inspector,
+    );
+    assert!(matches!(
+        err,
+        Err(CustodianError::RuntimeIntegrityBreach { invariant, .. }) if invariant == "DATE_CEILING_LE_2025_12_31"
+    ));
+    assert!(matches!(
+        cust.phase(),
+        CustodianPhase::AbortedForensicHold { .. }
+    ));
+    Ok(())
+}
+
+#[test]
+fn p1_b_settlement_with_undated_read_bytes_decoy_fails_closed() -> TestResult {
+    let temp = TempTestDir::new("p1_b_decoy_read")?;
+    let inspector = LocalProcessInspector::new("test-p1b-decoy");
+    let mock_host = MockHostResourceProbe::clean(8 * 1024 * 1024 * 1024);
+    let scope_2021 = utc(2021, 12, 31, 23, 59, 59)?;
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&data_dir)?;
+    let dated_csv = data_dir.join("real_2021.csv");
+    let decoy_bin = data_dir.join("decoy_unscanned.bin");
+    fs::write(&dated_csv, b"date,ret\n2021-12-31,0.001\n")?;
+    fs::write(&decoy_bin, b"opaque binary returns payload without date scan")?;
+
+    let cfg = make_config(&temp, "THERMO_CORE", "P1B_DECOY", "ledger_dc", &inspector);
+    let mut cust = PreregCustodian::seal_or_reseal(
+        cfg,
+        &SealRequest {
+            attempt_id: "att-p1b-dc".to_owned(),
+            prereg_sha256: dummy_sha("p1b_dc"),
+            data_domain: isolated_domain("p1b_dc", "2021-12-31"),
+            thresholds: EconomicThresholds::beta_trend_carry_charter(),
+            scope_max_date_utc: scope_2021,
+            now_utc: utc(2025, 12, 26, 7, 0, 0)?,
+        },
+        &mock_host,
+        &inspector,
+    )?;
+    let _ = cust.register_all_candidates_pre_return(
+        &clean_candidates()[..1],
+        utc(2025, 12, 26, 7, 1, 0)?,
+        &inspector,
+    )?;
+    cust.arm_single_evaluation(
+        &ArmRequest {
+            one_shot_nonce: "nonce-p1b-decoy-1234567890".to_owned(),
+            now_utc: utc(2025, 12, 26, 7, 2, 0)?,
+        },
+        &inspector,
+    )?;
+    let tok = cust.mark_returns_touched("att-p1b-dc", utc(2025, 12, 26, 7, 3, 0)?, &inspector)?;
+
+    // Even if a clean dated read is performed first, ANY undated `read_bytes` decoy call
+    // MUST monotonically taint the auditor and fail `date_ceiling_ok`!
+    let mut auditor = ScopedPathAuditor::new_for_token(vec![data_dir], &tok)?;
+    let _ = cust.open_forward_returns(&tok, &mut auditor, &dated_csv)?;
+    let _ = auditor.read_bytes(&decoy_bin)?;
+    assert_eq!(auditor.undated_reads_observed(), 1);
+
+    let acc = CheckedFixedPointAccumulator::new(0);
+    let report_path = write_clean_report(&temp, "p1b_decoy.md")?;
+    let proof = RuntimeProbeHarness::measure_and_seal(
+        &ProbeMeasurementInput {
+            program_id: "THERMO_CORE".to_owned(),
+            panel_id: "P1B_DECOY".to_owned(),
+            attempt_id: "att-p1b-dc".to_owned(),
+            trading_days_evaluated: 500,
+            max_daily_nav_conservation_error: 0.0,
+            nav_tolerance: 1e-10,
+            admm_max_residual: None,
+            admm_tolerance: None,
+            max_date_observed_utc: utc(2021, 12, 31, 12, 0, 0)?,
+            scope_max_date_utc: scope_2021,
+            report_artifact_path: report_path,
+            measured_utc: utc(2025, 12, 26, 7, 4, 0)?,
+        },
+        &auditor,
+        &acc,
+        &mock_host,
+    )?;
+    assert!(!proof.snapshot().date_ceiling_ok());
+    let err = cust.settle_evaluation(
+        tok,
+        &proof,
+        &clean_economics(),
+        &EconomicThresholds::beta_trend_carry_charter(),
+        &SettleRequest {
+            receipt_out_path: temp.path().join("receipts").join("p1b_dc.json"),
+            summary: "Decoy read_bytes attempt".to_owned(),
+            now_utc: utc(2025, 12, 26, 7, 5, 0)?,
+        },
+        &inspector,
+    );
+    assert!(matches!(
+        err,
+        Err(CustodianError::RuntimeIntegrityBreach { invariant, .. }) if invariant == "DATE_CEILING_LE_2025_12_31"
+    ));
+    Ok(())
+}
+
+#[test]
+fn p1_b_settlement_with_wrong_token_auditor_fails_closed() -> TestResult {
+    let temp = TempTestDir::new("p1_b_wrong_auditor")?;
+    let inspector = LocalProcessInspector::new("test-p1b-wrong-aud");
+    let mock_host = MockHostResourceProbe::clean(8 * 1024 * 1024 * 1024);
+    let scope_2021 = utc(2021, 12, 31, 23, 59, 59)?;
+    let data_dir = temp.path().join("data");
+
+    // Two disjoint panels A and B, each cleanly armed and touched.
+    let cfg_a = make_config(&temp, "THERMO_CORE", "P1B_PANEL_A", "ledger_a", &inspector);
+    let cfg_b = make_config(&temp, "THERMO_CORE", "P1B_PANEL_B", "ledger_b", &inspector);
+
+    let mut cust_a = PreregCustodian::seal_or_reseal(
+        cfg_a,
+        &SealRequest {
+            attempt_id: "att-aud-a".to_owned(),
+            prereg_sha256: dummy_sha("p1b_aud_a"),
+            data_domain: isolated_domain("p1b_aud_a", "2021-12-31"),
+            thresholds: EconomicThresholds::beta_trend_carry_charter(),
+            scope_max_date_utc: scope_2021,
+            now_utc: utc(2025, 12, 26, 8, 0, 0)?,
+        },
+        &mock_host,
+        &inspector,
+    )?;
+    let _ = cust_a.register_all_candidates_pre_return(
+        &clean_candidates()[..1],
+        utc(2025, 12, 26, 8, 1, 0)?,
+        &inspector,
+    )?;
+    cust_a.arm_single_evaluation(
+        &ArmRequest {
+            one_shot_nonce: "nonce-p1b-aud-a-1234567890".to_owned(),
+            now_utc: utc(2025, 12, 26, 8, 2, 0)?,
+        },
+        &inspector,
+    )?;
+    let tok_a = cust_a.mark_returns_touched("att-aud-a", utc(2025, 12, 26, 8, 3, 0)?, &inspector)?;
+    let mut auditor_a = read_clean_dated_auditor(&cust_a, &tok_a, &data_dir)?;
+
+    let mut cust_b = PreregCustodian::seal_or_reseal(
+        cfg_b,
+        &SealRequest {
+            attempt_id: "att-aud-b".to_owned(),
+            prereg_sha256: dummy_sha("p1b_aud_b"),
+            data_domain: isolated_domain("p1b_aud_b", "2021-12-31"),
+            thresholds: EconomicThresholds::beta_trend_carry_charter(),
+            scope_max_date_utc: scope_2021,
+            now_utc: utc(2025, 12, 26, 8, 4, 0)?,
+        },
+        &mock_host,
+        &inspector,
+    )?;
+    let _ = cust_b.register_all_candidates_pre_return(
+        &clean_candidates()[..1],
+        utc(2025, 12, 26, 8, 5, 0)?,
+        &inspector,
+    )?;
+    cust_b.arm_single_evaluation(
+        &ArmRequest {
+            one_shot_nonce: "nonce-p1b-aud-b-1234567890".to_owned(),
+            now_utc: utc(2025, 12, 26, 8, 6, 0)?,
+        },
+        &inspector,
+    )?;
+    let tok_b = cust_b.mark_returns_touched("att-aud-b", utc(2025, 12, 26, 8, 7, 0)?, &inspector)?;
+
+    // Attempting to reuse auditor_a on cust_b::open_forward_returns MUST fail closed!
+    let reuse_err = cust_b.open_forward_returns(
+        &tok_b,
+        &mut auditor_a,
+        &data_dir.join("returns_dated_2021.csv"),
+    );
+    assert!(matches!(
+        reuse_err,
+        Err(CustodianError::ReturnsAccessTokenMismatch { .. })
+    ));
+
+    // And minting a proof for cust_b using auditor_a MUST fail at settlement with AUDITOR_TOKEN_BINDING_MISMATCH!
+    let acc = CheckedFixedPointAccumulator::new(0);
+    let report_path = write_clean_report(&temp, "p1b_wrong_aud.md")?;
+    let forged_proof = RuntimeProbeHarness::measure_and_seal(
+        &ProbeMeasurementInput {
+            program_id: "THERMO_CORE".to_owned(),
+            panel_id: "P1B_PANEL_B".to_owned(),
+            attempt_id: "att-aud-b".to_owned(),
+            trading_days_evaluated: 500,
+            max_daily_nav_conservation_error: 0.0,
+            nav_tolerance: 1e-10,
+            admm_max_residual: None,
+            admm_tolerance: None,
+            max_date_observed_utc: utc(2021, 12, 31, 12, 0, 0)?,
+            scope_max_date_utc: scope_2021,
+            report_artifact_path: report_path,
+            measured_utc: utc(2025, 12, 26, 8, 8, 0)?,
+        },
+        &auditor_a,
+        &acc,
+        &mock_host,
+    )?;
+    let settle_err = cust_b.settle_evaluation(
+        tok_b,
+        &forged_proof,
+        &clean_economics(),
+        &EconomicThresholds::beta_trend_carry_charter(),
+        &SettleRequest {
+            receipt_out_path: temp.path().join("receipts").join("p1b_wrong_aud.json"),
+            summary: "Wrong auditor substitution".to_owned(),
+            now_utc: utc(2025, 12, 26, 8, 9, 0)?,
+        },
+        &inspector,
+    );
+    assert!(matches!(
+        settle_err,
+        Err(CustodianError::RuntimeIntegrityBreach { invariant, .. }) if invariant == "AUDITOR_TOKEN_BINDING_MISMATCH"
+    ));
+    assert!(matches!(
+        cust_b.phase(),
+        CustodianPhase::AbortedForensicHold { .. }
+    ));
+    Ok(())
+}
+
+#[test]
+fn p1_b_non_optimizer_optional_admm_none_and_beta_thresholds_settle_cleanly() -> TestResult {
+    let temp = TempTestDir::new("p1_b_beta_opt_admm")?;
+    let inspector = LocalProcessInspector::new("test-p1b-beta");
+    let mock_host = MockHostResourceProbe::clean(8 * 1024 * 1024 * 1024);
+    let scope_2025 = utc(2025, 12, 31, 23, 59, 59)?;
+    let data_dir = temp.path().join("data_beta");
+
+    let beta_thresholds = EconomicThresholds::beta_trend_carry_charter();
+    beta_thresholds.validate()?;
+    assert!((beta_thresholds.max_annualized_friction_bps - 50.0).abs() < 1e-12);
+    assert!((beta_thresholds.min_net_sharpe - 0.30).abs() < 1e-12);
+    assert!((beta_thresholds.min_spanning_t_stat - 0.0).abs() < 1e-12);
+    assert!((beta_thresholds.max_crash_loss_frac - 0.30).abs() < 1e-12);
+
+    let cfg = make_config(&temp, "THERMO_CORE", "BETA_TREND_CARRY", "ledger_beta", &inspector);
+    let mut cust = PreregCustodian::seal_or_reseal(
+        cfg,
+        &SealRequest {
+            attempt_id: "att-beta-1".to_owned(),
+            prereg_sha256: dummy_sha("beta_charter"),
+            data_domain: isolated_domain("beta_trend_carry", "2025-12-31"),
+            thresholds: beta_thresholds.clone(),
+            scope_max_date_utc: scope_2025,
+            now_utc: utc(2025, 12, 26, 9, 0, 0)?,
+        },
+        &mock_host,
+        &inspector,
+    )?;
+    let _ = cust.register_all_candidates_pre_return(
+        &clean_candidates()[..1],
+        utc(2025, 12, 26, 9, 1, 0)?,
+        &inspector,
+    )?;
+    cust.arm_single_evaluation(
+        &ArmRequest {
+            one_shot_nonce: "nonce-beta-charter-1234567890".to_owned(),
+            now_utc: utc(2025, 12, 26, 9, 2, 0)?,
+        },
+        &inspector,
+    )?;
+    let tok = cust.mark_returns_touched("att-beta-1", utc(2025, 12, 26, 9, 3, 0)?, &inspector)?;
+    let auditor = read_clean_dated_auditor(&cust, &tok, &data_dir)?;
+    let acc = CheckedFixedPointAccumulator::new(0);
+    let report_path = write_clean_report(&temp, "beta_report.md")?;
+
+    // Half-specified optional ADMM (Some without tol) MUST fail check_all_clean!
+    let bad_half_admm = RuntimeProbeHarness::measure_and_seal(
+        &ProbeMeasurementInput {
+            program_id: "THERMO_CORE".to_owned(),
+            panel_id: "BETA_TREND_CARRY".to_owned(),
+            attempt_id: "att-beta-1".to_owned(),
+            trading_days_evaluated: 3800,
+            max_daily_nav_conservation_error: 0.0,
+            nav_tolerance: 1e-10,
+            admm_max_residual: Some(0.0),
+            admm_tolerance: None,
+            max_date_observed_utc: utc(2025, 12, 31, 12, 0, 0)?,
+            scope_max_date_utc: scope_2025,
+            report_artifact_path: report_path.clone(),
+            measured_utc: utc(2025, 12, 26, 9, 4, 0)?,
+        },
+        &auditor,
+        &acc,
+        &mock_host,
+    )?;
+    assert!(matches!(
+        bad_half_admm.check_all_clean(),
+        Err(("ADMM_RESIDUAL", _))
+    ));
+
+    // Non-optimizer strategy (admm = None/None) with realistic Beta SR=0.42, friction=38 bps,
+    // spanning_t=0.0, crash_loss=0.22 MUST settle cleanly with Pass!
+    let proof = RuntimeProbeHarness::measure_and_seal(
+        &ProbeMeasurementInput {
+            program_id: "THERMO_CORE".to_owned(),
+            panel_id: "BETA_TREND_CARRY".to_owned(),
+            attempt_id: "att-beta-1".to_owned(),
+            trading_days_evaluated: 3800,
+            max_daily_nav_conservation_error: 1e-13,
+            nav_tolerance: 1e-10,
+            admm_max_residual: None,
+            admm_tolerance: None,
+            max_date_observed_utc: utc(2025, 12, 31, 12, 0, 0)?,
+            scope_max_date_utc: scope_2025,
+            report_artifact_path: report_path,
+            measured_utc: utc(2025, 12, 26, 9, 5, 0)?,
+        },
+        &auditor,
+        &acc,
+        &mock_host,
+    )?;
+    assert!(proof.check_all_clean().is_ok());
+    assert_eq!(proof.snapshot().admm_max_residual(), None);
+    assert_eq!(proof.snapshot().admm_tolerance(), None);
+
+    let beta_econ = EconomicKillSwitches {
+        annualized_turnover: 6.2,
+        annualized_friction_bps: 38.0,
+        max_single_day_gap_loss_frac: 0.032,
+        seasonality_r2: 0.04,
+        net_sharpe: 0.42,
+        net_t_stat: 1.65,
+        spanning_t_stat: 0.0,
+        crash_loss_frac: 0.22,
+        worst_monthly_period_loss_frac: 0.085,
+        intramonth_shadow_loss_frac: 0.11,
+        max_single_root_pnl_share: 0.19,
+        additional_economic_failures: Vec::new(),
+    };
+    let receipt = cust.settle_evaluation(
+        tok,
+        &proof,
+        &beta_econ,
+        &beta_thresholds,
+        &SettleRequest {
+            receipt_out_path: temp.path().join("receipts").join("beta_pass.json"),
+            summary: "Plain Trend+Carry Beta implementation check pass".to_owned(),
+            now_utc: utc(2025, 12, 26, 9, 6, 0)?,
+        },
+        &inspector,
+    )?;
+    receipt.verify_integrity()?;
+    assert_eq!(receipt.verdict, EconomicVerdict::Pass);
+    assert_eq!(
+        receipt.runtime_integrity.auditor_history_entry_sha256(),
+        proof.bound_history_entry_sha256()
     );
     Ok(())
 }

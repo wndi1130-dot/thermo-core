@@ -8,7 +8,7 @@ use crate::error::CustodianError;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -92,6 +92,8 @@ pub struct ScopedPathAuditor {
     max_observed_data_date: Option<NaiveDate>,
     max_observed_data_timestamp_utc: Option<DateTime<Utc>>,
     date_ceiling_breaches_observed: usize,
+    undated_reads_observed: usize,
+    bound_history_entry_sha256: Option<String>,
 }
 
 impl ScopedPathAuditor {
@@ -137,7 +139,38 @@ impl ScopedPathAuditor {
             max_observed_data_date: None,
             max_observed_data_timestamp_utc: None,
             date_ceiling_breaches_observed: 0,
+            undated_reads_observed: 0,
+            bound_history_entry_sha256: None,
         })
+    }
+
+    /// Construct a `ScopedPathAuditor` explicitly bound up front to a minted
+    /// `ReturnsAccessToken`'s `history_entry_sha256` (`P1-B`).
+    pub fn new_for_token(
+        allowed_roots: Vec<PathBuf>,
+        token: &crate::custodian::ReturnsAccessToken,
+    ) -> Result<Self, CustodianError> {
+        let mut auditor = Self::new(allowed_roots)?;
+        auditor.bound_history_entry_sha256 = Some(token.history_entry_sha256().to_owned());
+        Ok(auditor)
+    }
+
+    pub(crate) fn bind_or_verify_token_history_sha256(
+        &mut self,
+        history_entry_sha256: &str,
+    ) -> Result<(), CustodianError> {
+        match &self.bound_history_entry_sha256 {
+            None => {
+                self.bound_history_entry_sha256 = Some(history_entry_sha256.to_owned());
+                Ok(())
+            }
+            Some(existing) if existing == history_entry_sha256 => Ok(()),
+            Some(existing) => Err(CustodianError::ReturnsAccessTokenMismatch {
+                detail: format!(
+                    "ScopedPathAuditor already bound to token history_entry_sha256 '{existing}', cannot reuse with '{history_entry_sha256}'"
+                ),
+            }),
+        }
     }
 
     fn record_block(&mut self, path: &Path, reason: String) -> CustodianError {
@@ -269,7 +302,9 @@ impl ScopedPathAuditor {
         self.resolve_and_validate(path)
     }
 
-    /// Read file bytes strictly through the allowlist/2026/holdout/sealed barrier and record SHA-256.
+    /// Read raw file bytes through the allowlist/2026/holdout/sealed barrier and record SHA-256.
+    /// Because `read_bytes` does NOT scan date bounds (`P1-B`), any call monotonically taints
+    /// `undated_reads_observed` so this auditor fails `date_ceiling_ok` at settlement.
     pub fn read_bytes(&mut self, path: &Path) -> Result<Vec<u8>, CustodianError> {
         let canon = self.resolve_and_validate(path)?;
         let bytes = fs::read(&canon).map_err(|e| CustodianError::Io {
@@ -280,6 +315,7 @@ impl ScopedPathAuditor {
             path: canon.display().to_string(),
             message: "file size overflow".to_owned(),
         })?;
+        self.undated_reads_observed = self.undated_reads_observed.saturating_add(1);
         self.opened_files.push(OpenedFileAudit {
             canonical_path: canon.display().to_string(),
             sha256: sha256_hex(&bytes),
@@ -288,33 +324,11 @@ impl ScopedPathAuditor {
         Ok(bytes)
     }
 
-    /// Open a read-only `File` handle after validating path and recording its SHA-256.
-    pub fn open_read(&mut self, path: &Path) -> Result<File, CustodianError> {
-        let canon = self.resolve_and_validate(path)?;
-        let bytes = fs::read(&canon).map_err(|e| CustodianError::Io {
-            path: canon.display().to_string(),
-            message: e.to_string(),
-        })?;
-        let byte_len = u64::try_from(bytes.len()).map_err(|_| CustodianError::Io {
-            path: canon.display().to_string(),
-            message: "file size overflow".to_owned(),
-        })?;
-        self.opened_files.push(OpenedFileAudit {
-            canonical_path: canon.display().to_string(),
-            sha256: sha256_hex(&bytes),
-            byte_len,
-        });
-        File::open(&canon).map_err(|e| CustodianError::Io {
-            path: canon.display().to_string(),
-            message: e.to_string(),
-        })
-    }
-
     /// Read return file bytes strictly through the allowlist/2026/holdout/sealed barrier,
     /// record SHA-256, and directly scan the opened file bytes for `YYYY-MM-DD` date tokens
-    /// (`P1-4`: never trusting caller-supplied max dates). Any `2026+` or out-of-scope date
-    /// breach is recorded monotonically and fails closed with `DateCeilingViolation`.
-    pub fn read_dated_bytes(
+    /// (`P1-4` + `P1-B`: `pub(crate)` so forward returns MUST pass through
+    /// `PreregCustodian::open_forward_returns` with a verified `ReturnsAccessToken`).
+    pub(crate) fn read_dated_bytes(
         &mut self,
         path: &Path,
         scope_max_utc: DateTime<Utc>,
@@ -392,6 +406,16 @@ impl ScopedPathAuditor {
     /// Monotonic measured count of file-content date ceiling violations observed.
     pub fn date_ceiling_breaches_observed(&self) -> usize {
         self.date_ceiling_breaches_observed
+    }
+
+    /// Monotonic count of undated `read_bytes` calls (`P1-B`: non-zero fails `date_ceiling_ok`).
+    pub fn undated_reads_observed(&self) -> usize {
+        self.undated_reads_observed
+    }
+
+    /// `ReturnsAccessToken` history entry SHA-256 this auditor is bound to (`P1-B`).
+    pub fn bound_history_entry_sha256(&self) -> Option<&str> {
+        self.bound_history_entry_sha256.as_deref()
     }
 }
 
@@ -735,13 +759,14 @@ pub struct RuntimeIntegritySnapshot {
     pub(crate) max_daily_nav_conservation_error: f64,
     pub(crate) nav_tolerance: f64,
     pub(crate) admm_residual_ok: bool,
-    pub(crate) admm_max_residual: f64,
-    pub(crate) admm_tolerance: f64,
+    pub(crate) admm_max_residual: Option<f64>,
+    pub(crate) admm_tolerance: Option<f64>,
     pub(crate) date_ceiling_ok: bool,
     pub(crate) max_date_observed_utc: String,
     pub(crate) scope_max_date_utc: String,
     pub(crate) sealed_or_holdout_paths_touched: usize,
     pub(crate) opened_file_count: usize,
+    pub(crate) auditor_history_entry_sha256: Option<String>,
     pub(crate) active_child_processes: usize,
     pub(crate) free_virt_bytes: u64,
     pub(crate) probe_kind: String,
@@ -771,12 +796,16 @@ impl RuntimeIntegritySnapshot {
         self.admm_residual_ok
     }
 
-    pub fn admm_max_residual(&self) -> f64 {
+    pub fn admm_max_residual(&self) -> Option<f64> {
         self.admm_max_residual
     }
 
-    pub fn admm_tolerance(&self) -> f64 {
+    pub fn admm_tolerance(&self) -> Option<f64> {
         self.admm_tolerance
+    }
+
+    pub fn auditor_history_entry_sha256(&self) -> Option<&str> {
+        self.auditor_history_entry_sha256.as_deref()
     }
 
     pub fn date_ceiling_ok(&self) -> bool {
@@ -865,29 +894,40 @@ impl RuntimeIntegritySnapshot {
                 ),
             ));
         }
-        if !self.admm_residual_ok
-            || !self.admm_max_residual.is_finite()
-            || !self.admm_tolerance.is_finite()
-            || self.admm_max_residual < 0.0
-            || self.admm_tolerance <= 0.0
-            || self.admm_max_residual > self.admm_tolerance
-        {
-            return Err((
-                "ADMM_RESIDUAL",
-                format!(
-                    "admm_residual_ok={} residual={:.3e} tol={:.3e}",
-                    self.admm_residual_ok, self.admm_max_residual, self.admm_tolerance
-                ),
-            ));
-        }
-        if !self.date_ceiling_ok {
-            return Err((
-                "DATE_CEILING_LE_2025_12_31",
-                format!(
-                    "max_date_observed_utc='{}' breached ceiling '{}'",
-                    self.max_date_observed_utc, self.scope_max_date_utc
-                ),
-            ));
+        match (self.admm_max_residual, self.admm_tolerance) {
+            (None, None) => {
+                if !self.admm_residual_ok {
+                    return Err((
+                        "ADMM_RESIDUAL",
+                        "admm_residual_ok=false with optional ADMM disabled".to_owned(),
+                    ));
+                }
+            }
+            (Some(res), Some(tol)) => {
+                if !self.admm_residual_ok
+                    || !res.is_finite()
+                    || !tol.is_finite()
+                    || res < 0.0
+                    || tol <= 0.0
+                    || res > tol
+                {
+                    return Err((
+                        "ADMM_RESIDUAL",
+                        format!(
+                            "admm_residual_ok={} residual={:.3e} tol={:.3e}",
+                            self.admm_residual_ok, res, tol
+                        ),
+                    ));
+                }
+            }
+            (res, tol) => {
+                return Err((
+                    "ADMM_RESIDUAL",
+                    format!(
+                        "incomplete optional ADMM pair: residual={res:?}, tol={tol:?}"
+                    ),
+                ));
+            }
         }
         if self.sealed_or_holdout_paths_touched != 0 {
             return Err((
@@ -895,6 +935,15 @@ impl RuntimeIntegritySnapshot {
                 format!(
                     "{} forbidden or out-of-scope path access attempts recorded",
                     self.sealed_or_holdout_paths_touched
+                ),
+            ));
+        }
+        if !self.date_ceiling_ok {
+            return Err((
+                "DATE_CEILING_LE_2025_12_31",
+                format!(
+                    "max_date_observed_utc='{}' failed scanned date ceiling '{}'",
+                    self.max_date_observed_utc, self.scope_max_date_utc
                 ),
             ));
         }
@@ -965,6 +1014,10 @@ impl MeasuredRuntimeProof {
     pub fn check_all_clean(&self) -> Result<(), (&'static str, String)> {
         self.snapshot.check_all_clean()
     }
+
+    pub fn bound_history_entry_sha256(&self) -> Option<&str> {
+        self.snapshot.auditor_history_entry_sha256()
+    }
 }
 
 /// Numerical & artifact inputs combined with live probe readings inside `RuntimeProbeHarness`.
@@ -976,8 +1029,10 @@ pub struct ProbeMeasurementInput {
     pub trading_days_evaluated: usize,
     pub max_daily_nav_conservation_error: f64,
     pub nav_tolerance: f64,
-    pub admm_max_residual: f64,
-    pub admm_tolerance: f64,
+    /// Optional ADMM optimizer residual check (`None` for non-optimizer strategies).
+    pub admm_max_residual: Option<f64>,
+    /// Optional ADMM optimizer residual tolerance (`None` for non-optimizer strategies).
+    pub admm_tolerance: Option<f64>,
     pub max_date_observed_utc: DateTime<Utc>,
     pub scope_max_date_utc: DateTime<Utc>,
     pub report_artifact_path: PathBuf,
@@ -1001,16 +1056,37 @@ impl RuntimeProbeHarness {
             "max_daily_nav_conservation_error",
         )?;
         let nav_tol = require_finite(input.nav_tolerance, "nav_tolerance")?;
-        let admm_res = require_finite(input.admm_max_residual, "admm_max_residual")?;
-        let admm_tol = require_finite(input.admm_tolerance, "admm_tolerance")?;
+        let (admm_residual_ok, admm_max_residual, admm_tolerance) =
+            match (input.admm_max_residual, input.admm_tolerance) {
+                (None, None) => (true, None, None),
+                (Some(res), Some(tol)) => {
+                    let res_f = require_finite(res, "admm_max_residual")?;
+                    let tol_f = require_finite(tol, "admm_tolerance")?;
+                    (
+                        res_f >= 0.0 && tol_f > 0.0 && res_f <= tol_f,
+                        Some(res_f),
+                        Some(tol_f),
+                    )
+                }
+                (Some(res), None) => {
+                    let res_f = require_finite(res, "admm_max_residual")?;
+                    (false, Some(res_f), None)
+                }
+                (None, Some(tol)) => {
+                    let tol_f = require_finite(tol, "admm_tolerance")?;
+                    (false, None, Some(tol_f))
+                }
+            };
 
         let nav_conservation_ok = nav_err >= 0.0 && nav_tol > 0.0 && nav_err <= nav_tol;
-        let admm_residual_ok = admm_res >= 0.0 && admm_tol > 0.0 && admm_res <= admm_tol;
 
-        let effective_max_date_observed_utc = match path_auditor.max_observed_data_timestamp_utc() {
-            Some(scanned_ts) => input.max_date_observed_utc.max(scanned_ts),
-            None => input.max_date_observed_utc,
-        };
+        // P1-B: Fail closed unconditionally when no dated read has been scanned by
+        // `ScopedPathAuditor` (or if any undated `read_bytes` call tainted the auditor).
+        let (effective_max_date_observed_utc, has_scanned_date) =
+            match path_auditor.max_observed_data_timestamp_utc() {
+                Some(scanned_ts) => (input.max_date_observed_utc.max(scanned_ts), true),
+                None => (input.max_date_observed_utc, false),
+            };
         let scope_valid = validate_utc_datetime_ceiling(
             input.scope_max_date_utc,
             HARD_MAX_DATE_YYYYMMDD,
@@ -1023,7 +1099,9 @@ impl RuntimeProbeHarness {
             "max_date_observed_utc",
         )
         .is_ok();
-        let date_ceiling_ok = scope_valid
+        let date_ceiling_ok = has_scanned_date
+            && path_auditor.undated_reads_observed() == 0
+            && scope_valid
             && obs_valid
             && effective_max_date_observed_utc <= input.scope_max_date_utc
             && path_auditor.date_ceiling_breaches_observed() == 0;
@@ -1068,13 +1146,16 @@ impl RuntimeProbeHarness {
             max_daily_nav_conservation_error: nav_err,
             nav_tolerance: nav_tol,
             admm_residual_ok,
-            admm_max_residual: admm_res,
-            admm_tolerance: admm_tol,
+            admm_max_residual,
+            admm_tolerance,
             date_ceiling_ok,
             max_date_observed_utc: format_utc_rfc3339(effective_max_date_observed_utc),
             scope_max_date_utc: format_utc_rfc3339(input.scope_max_date_utc),
             sealed_or_holdout_paths_touched: sealed_touches,
             opened_file_count: path_auditor.opened_files().len(),
+            auditor_history_entry_sha256: path_auditor
+                .bound_history_entry_sha256()
+                .map(str::to_owned),
             active_child_processes: host_sample.active_child_processes,
             free_virt_bytes: host_sample.free_virt_bytes,
             probe_kind,

@@ -71,6 +71,27 @@ impl EconomicThresholds {
         Self::locked_v7_k2()
     }
 
+    /// Plain Multi-Asset Trend & Carry Risk-Premia Beta thresholds aligned 1:1 with the
+    /// user-signed `docs/BETA_TREND_CARRY_CHARTER.md` (`CP12`: `<= 50 bps/yr` NAV cap,
+    /// `SR >= 0.30` beta floor, `0.0` spanning bar since beta != alpha, `30%` crash tolerance).
+    /// Note: `HARD_MAX_DATE_YYYYMMDD = 2025_12_31` remains hard-locked; any `2027+` live/paper
+    /// trial requires a separately approved ceiling change.
+    pub const fn beta_trend_carry_charter() -> Self {
+        Self {
+            max_annualized_turnover: 14.0,
+            max_annualized_friction_bps: 50.0,
+            max_single_day_gap_loss_frac: 0.06,
+            max_seasonality_r2: 0.25,
+            min_net_sharpe: 0.30,
+            min_net_t_stat: 1.0,
+            min_spanning_t_stat: 0.0,
+            max_crash_loss_frac: 0.30,
+            max_monthly_period_loss_frac: 0.12,
+            max_intramonth_shadow_loss_frac: 0.18,
+            max_single_root_pnl_share: 0.35,
+        }
+    }
+
     /// Enforce strict finiteness (`NonFiniteValue`) and domain sanity bounds (`ContractValidation`):
     /// - `max_annualized_turnover > 0.0`, `max_annualized_friction_bps > 0.0`
     /// - `min_net_sharpe > 0.0`, `min_net_t_stat > 0.0`, `min_spanning_t_stat >= 0.0`
@@ -1765,6 +1786,7 @@ impl PreregCustodian {
         path: &Path,
     ) -> Result<OpenedForwardReturns, CustodianError> {
         let scope_max = self.verify_returns_token(token)?;
+        auditor.bind_or_verify_token_history_sha256(token.history_entry_sha256())?;
         let (bytes, bounds, file_sha256) = auditor.read_dated_bytes(path, scope_max)?;
         Ok(OpenedForwardReturns {
             bytes,
@@ -1893,6 +1915,28 @@ impl PreregCustodian {
             return Err(CustodianError::RuntimeIntegrityBreach {
                 incident_id: archived.manifest.incident_id,
                 invariant: invariant.to_owned(),
+                detail,
+                manifest_path: archived.manifest_path,
+            });
+        }
+
+        // P1-B: Verify the MeasuredRuntimeProof's ScopedPathAuditor is cryptographically bound
+        // to THIS ReturnsAccessToken's history_entry_sha256 (blocking wrong-auditor substitution).
+        if proof.bound_history_entry_sha256() != Some(token.history_entry_sha256()) {
+            let detail = format!(
+                "ScopedPathAuditor token binding {:?} does not match active ReturnsAccessToken history_entry_sha256 '{}'",
+                proof.bound_history_entry_sha256(),
+                token.history_entry_sha256()
+            );
+            let archived = self.abort_to_forensic_hold(
+                format!("runtime integrity breach on AUDITOR_TOKEN_BINDING_MISMATCH: {detail}"),
+                false,
+                req.now_utc,
+                inspector,
+            )?;
+            return Err(CustodianError::RuntimeIntegrityBreach {
+                incident_id: archived.manifest.incident_id,
+                invariant: "AUDITOR_TOKEN_BINDING_MISMATCH".to_owned(),
                 detail,
                 manifest_path: archived.manifest_path,
             });
