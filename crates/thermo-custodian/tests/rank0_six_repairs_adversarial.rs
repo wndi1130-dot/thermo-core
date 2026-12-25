@@ -228,8 +228,8 @@ fn default_attempt_history_constant_and_config_default() -> TestResult {
         inspector.self_identity().clone(),
     );
     assert_eq!(
-        cfg.attempt_history_path,
-        PathBuf::from(DEFAULT_ATTEMPT_HISTORY_PATH)
+        cfg.attempt_history_path(),
+        Path::new(DEFAULT_ATTEMPT_HISTORY_PATH)
     );
     Ok(())
 }
@@ -885,7 +885,7 @@ fn repair3_attempt_history_tamper_detection_fails_closed() -> TestResult {
     let _tok =
         custodian.mark_returns_touched("att-tamper-1", utc(2025, 12, 24, 15, 3, 0)?, &inspector)?;
 
-    let history_path = cfg.attempt_history_path.clone();
+    let history_path = cfg.attempt_history_path().to_path_buf();
     let original = fs::read_to_string(&history_path)?;
     let ledger = AttemptHistoryLedger::new(&history_path)?;
     assert_eq!(ledger.verify_and_read_all()?.len(), 4);
@@ -1138,7 +1138,7 @@ fn repair4_and_repair5_oom_pre_custodian_abort_archives_manifest_without_opening
     );
 
     // attempt_history.jsonl logged PreCustodianAbort with manifest hash and returns_touched=false.
-    let history = AttemptHistoryLedger::new(&cfg.attempt_history_path)?;
+    let history = AttemptHistoryLedger::new(cfg.attempt_history_path())?;
     let entries = history.verify_and_read_all()?;
     assert_eq!(entries.len(), 1);
     assert_eq!(
@@ -1676,7 +1676,7 @@ fn repair5_forensic_incident_manifest_verifies_exe_git_head_sources_ledgers_and_
     );
 
     // Verify attempt_history.jsonl recorded the manifest SHA-256 on AbortedForensicHold.
-    let history = AttemptHistoryLedger::new(&cfg.attempt_history_path)?;
+    let history = AttemptHistoryLedger::new(cfg.attempt_history_path())?;
     let entries = history.verify_and_read_all()?;
     let last = entries.last().ok_or("expected non-empty attempt_history")?;
     assert_eq!(
@@ -2584,7 +2584,7 @@ fn p1_1_thresholds_tampering_at_settlement_triggers_forensic_hold_and_incident_m
     assert_eq!(cust.record().thresholds_sha256, expected_thresh_sha);
 
     // Verify attempt_history.jsonl also recorded thresholds and thresholds_sha256.
-    let hist = AttemptHistoryLedger::new(&cfg.attempt_history_path)?;
+    let hist = AttemptHistoryLedger::new(cfg.attempt_history_path())?;
     let entries = hist.verify_and_read_all()?;
     assert_eq!(
         entries[0].thresholds_sha256.as_deref(),
@@ -3066,7 +3066,7 @@ fn p1_3_anchored_attempt_history_catches_deletion_truncation_and_anchor_tamperin
     let scope_max = utc(2021, 12, 31, 23, 59, 59)?;
 
     let cfg = make_config(&temp, "THERMO_V7", "ANCHOR_PANEL", "ledger_1", &inspector);
-    let ledger = AttemptHistoryLedger::new(&cfg.attempt_history_path)?;
+    let ledger = AttemptHistoryLedger::new(cfg.attempt_history_path())?;
 
     // Explicit empty initialization creates anchor(0, GENESIS).
     let init_anchor = ledger.initialize_empty(
@@ -4267,5 +4267,415 @@ fn review_fix8_corrupt_lease_sidecar_fails_closed_and_reconcile_interrupted_arme
         reopened.phase(),
         CustodianPhase::AbortedForensicHold { .. }
     ));
+    Ok(())
+}
+
+// ============================================================================
+// CP12 Commit 2 — P1-A Adversarial Regression Tests (Mark-Time Locked Guard)
+// ============================================================================
+
+#[test]
+fn p1_a_two_live_handles_while_armed_and_snapshot_restore_block_second_token() -> TestResult {
+    let temp = TempTestDir::new("p1_a_two_handles")?;
+    let inspector = LocalProcessInspector::new("test-p1a-two-handles");
+    let mock_host = MockHostResourceProbe::clean(8 * 1024 * 1024 * 1024);
+    let scope_2021 = utc(2021, 12, 31, 23, 59, 59)?;
+
+    let cfg = make_config(&temp, "THERMO_CORE", "P1A_TWO_HANDLES", "ledger_h", &inspector);
+    let mut handle1 = PreregCustodian::seal_or_reseal(
+        cfg.clone(),
+        &SealRequest {
+            attempt_id: "att-p1a-h1".to_owned(),
+            prereg_sha256: dummy_sha("p1a_two_handles"),
+            data_domain: isolated_domain("p1a_two_handles", "2021-12-31"),
+            thresholds: EconomicThresholds::locked_v7_k2(),
+            scope_max_date_utc: scope_2021,
+            now_utc: utc(2025, 12, 26, 1, 0, 0)?,
+        },
+        &mock_host,
+        &inspector,
+    )?;
+    let _ = handle1.register_all_candidates_pre_return(
+        &clean_candidates()[..1],
+        utc(2025, 12, 26, 1, 1, 0)?,
+        &inspector,
+    )?;
+    handle1.arm_single_evaluation(
+        &ArmRequest {
+            one_shot_nonce: "nonce-p1a-two-handles-1234567890".to_owned(),
+            now_utc: utc(2025, 12, 26, 1, 2, 0)?,
+        },
+        &inspector,
+    )?;
+
+    // Snapshot custodian_state.json while Armed AND open a second live handle concurrently.
+    let armed_state_snapshot = fs::read(cfg.custodian_state_path())?;
+    let mut handle2 = PreregCustodian::open(
+        cfg.clone(),
+        utc(2025, 12, 26, 1, 2, 30)?,
+        &mock_host,
+        &inspector,
+    )?;
+
+    // First handle marks returns touched and gets the one-shot token.
+    let _tok1 = handle1.mark_returns_touched(
+        "att-p1a-h1",
+        utc(2025, 12, 26, 1, 3, 0)?,
+        &inspector,
+    )?;
+
+    // Second live handle (still holding Armed in memory) MUST fail closed under attempt_history lock!
+    let second_mark = handle2.mark_returns_touched(
+        "att-p1a-h1",
+        utc(2025, 12, 26, 1, 4, 0)?,
+        &inspector,
+    );
+    assert!(
+        matches!(
+            second_mark,
+            Err(CustodianError::PostReturnResealForbidden { .. })
+        ),
+        "expected PostReturnResealForbidden on second live handle, got {second_mark:?}"
+    );
+
+    // Even restoring the earlier Armed custodian_state.json snapshot on disk MUST NOT allow re-minting!
+    fs::write(cfg.custodian_state_path(), &armed_state_snapshot)?;
+    let mut restored = PreregCustodian::open(
+        cfg,
+        utc(2025, 12, 26, 1, 5, 0)?,
+        &mock_host,
+        &inspector,
+    )?;
+    let restored_mark = restored.mark_returns_touched(
+        "att-p1a-h1",
+        utc(2025, 12, 26, 1, 6, 0)?,
+        &inspector,
+    );
+    assert!(
+        matches!(
+            restored_mark,
+            Err(CustodianError::PostReturnResealForbidden { .. })
+        ),
+        "expected PostReturnResealForbidden after Armed state snapshot restore, got {restored_mark:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn p1_a_two_armed_attempts_in_separate_ledger_dirs_block_second_mark() -> TestResult {
+    let temp = TempTestDir::new("p1_a_two_armed")?;
+    let inspector = LocalProcessInspector::new("test-p1a-two-armed");
+    let mock_host = MockHostResourceProbe::clean(8 * 1024 * 1024 * 1024);
+    let scope_2021 = utc(2021, 12, 31, 23, 59, 59)?;
+
+    let cfg_a = make_config(&temp, "THERMO_CORE", "P1A_PANEL", "ledger_a", &inspector);
+    let cfg_b = make_config(&temp, "THERMO_CORE", "P1A_PANEL", "ledger_b", &inspector);
+    let dom = isolated_domain("p1a_two_armed", "2021-12-31");
+
+    let mut cust_a = PreregCustodian::seal_or_reseal(
+        cfg_a,
+        &SealRequest {
+            attempt_id: "att-p1a-a".to_owned(),
+            prereg_sha256: dummy_sha("p1a_a"),
+            data_domain: dom.clone(),
+            thresholds: EconomicThresholds::locked_v7_k2(),
+            scope_max_date_utc: scope_2021,
+            now_utc: utc(2025, 12, 26, 2, 0, 0)?,
+        },
+        &mock_host,
+        &inspector,
+    )?;
+    let _ = cust_a.register_all_candidates_pre_return(
+        &clean_candidates()[..1],
+        utc(2025, 12, 26, 2, 1, 0)?,
+        &inspector,
+    )?;
+    cust_a.arm_single_evaluation(
+        &ArmRequest {
+            one_shot_nonce: "nonce-p1a-armed-a-1234567890".to_owned(),
+            now_utc: utc(2025, 12, 26, 2, 2, 0)?,
+        },
+        &inspector,
+    )?;
+
+    // Arm a second attempt for the same panel in a different ledger_dir BEFORE either touches returns.
+    let mut cust_b = PreregCustodian::seal_or_reseal(
+        cfg_b,
+        &SealRequest {
+            attempt_id: "att-p1a-b".to_owned(),
+            prereg_sha256: dummy_sha("p1a_b"),
+            data_domain: dom,
+            thresholds: EconomicThresholds::locked_v7_k2(),
+            scope_max_date_utc: scope_2021,
+            now_utc: utc(2025, 12, 26, 2, 3, 0)?,
+        },
+        &mock_host,
+        &inspector,
+    )?;
+    let _ = cust_b.register_all_candidates_pre_return(
+        &clean_candidates()[..1],
+        utc(2025, 12, 26, 2, 4, 0)?,
+        &inspector,
+    )?;
+    cust_b.arm_single_evaluation(
+        &ArmRequest {
+            one_shot_nonce: "nonce-p1a-armed-b-1234567890".to_owned(),
+            now_utc: utc(2025, 12, 26, 2, 5, 0)?,
+        },
+        &inspector,
+    )?;
+
+    // First armed attempt touches returns -> succeeds.
+    let _tok_a = cust_a.mark_returns_touched(
+        "att-p1a-a",
+        utc(2025, 12, 26, 2, 6, 0)?,
+        &inspector,
+    )?;
+
+    // Second armed attempt (different attempt_id, different ledger_dir) MUST fail closed at mark time!
+    let err_b = cust_b.mark_returns_touched(
+        "att-p1a-b",
+        utc(2025, 12, 26, 2, 7, 0)?,
+        &inspector,
+    );
+    assert!(
+        matches!(err_b, Err(CustodianError::PostReturnResealForbidden { .. })),
+        "expected PostReturnResealForbidden on second armed attempt, got {err_b:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn p1_a_overlapping_domain_across_programs_armed_concurrently_blocks_second_mark() -> TestResult {
+    let temp = TempTestDir::new("p1_a_overlap_prog")?;
+    let inspector = LocalProcessInspector::new("test-p1a-overlap");
+    let mock_host = MockHostResourceProbe::clean(8 * 1024 * 1024 * 1024);
+    let scope_2021 = utc(2021, 12, 31, 23, 59, 59)?;
+
+    let cfg_p1 = make_config(&temp, "PROG_ALPHA", "PANEL_1", "ledger_p1", &inspector);
+    let cfg_p2 = make_config(&temp, "PROG_BETA", "PANEL_2", "ledger_p2", &inspector);
+    let dom1 = DataDomainKey::new(
+        "CME_GLBX_MDP3",
+        "COMMODITY_FUTURES",
+        "2010-06-01",
+        "2021-12-31",
+    )?;
+    let dom2 = DataDomainKey::new(
+        "cme-glbx-mdp3",
+        "commodity_futures",
+        "2018-01-01",
+        "2025-12-31",
+    )?;
+
+    let mut cust1 = PreregCustodian::seal_or_reseal(
+        cfg_p1,
+        &SealRequest {
+            attempt_id: "att-prog1".to_owned(),
+            prereg_sha256: dummy_sha("p1a_prog1"),
+            data_domain: dom1,
+            thresholds: EconomicThresholds::locked_v7_k2(),
+            scope_max_date_utc: scope_2021,
+            now_utc: utc(2025, 12, 26, 3, 0, 0)?,
+        },
+        &mock_host,
+        &inspector,
+    )?;
+    let _ = cust1.register_all_candidates_pre_return(
+        &clean_candidates()[..1],
+        utc(2025, 12, 26, 3, 1, 0)?,
+        &inspector,
+    )?;
+    cust1.arm_single_evaluation(
+        &ArmRequest {
+            one_shot_nonce: "nonce-p1a-prog1-1234567890".to_owned(),
+            now_utc: utc(2025, 12, 26, 3, 2, 0)?,
+        },
+        &inspector,
+    )?;
+
+    let mut cust2 = PreregCustodian::seal_or_reseal(
+        cfg_p2,
+        &SealRequest {
+            attempt_id: "att-prog2".to_owned(),
+            prereg_sha256: dummy_sha("p1a_prog2"),
+            data_domain: dom2,
+            thresholds: EconomicThresholds::locked_v7_k2(),
+            scope_max_date_utc: utc(2025, 12, 31, 23, 59, 59)?,
+            now_utc: utc(2025, 12, 26, 3, 3, 0)?,
+        },
+        &mock_host,
+        &inspector,
+    )?;
+    let _ = cust2.register_all_candidates_pre_return(
+        &clean_candidates()[..1],
+        utc(2025, 12, 26, 3, 4, 0)?,
+        &inspector,
+    )?;
+    cust2.arm_single_evaluation(
+        &ArmRequest {
+            one_shot_nonce: "nonce-p1a-prog2-1234567890".to_owned(),
+            now_utc: utc(2025, 12, 26, 3, 5, 0)?,
+        },
+        &inspector,
+    )?;
+
+    let _tok1 = cust1.mark_returns_touched(
+        "att-prog1",
+        utc(2025, 12, 26, 3, 6, 0)?,
+        &inspector,
+    )?;
+
+    let err2 = cust2.mark_returns_touched(
+        "att-prog2",
+        utc(2025, 12, 26, 3, 7, 0)?,
+        &inspector,
+    );
+    assert!(
+        matches!(err2, Err(CustodianError::DomainRetiredResealForbidden { .. })),
+        "expected DomainRetiredResealForbidden for overlapping domain across programs, got {err2:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn p1_a_low_memory_open_then_successful_reopen_does_not_lock_out() -> TestResult {
+    let temp = TempTestDir::new("p1_a_low_mem_reopen")?;
+    let inspector = LocalProcessInspector::new("test-p1a-lowmem");
+    let healthy_host = MockHostResourceProbe::clean(8 * 1024 * 1024 * 1024);
+    let oom_host = MockHostResourceProbe::clean(512 * 1024 * 1024);
+    let scope_2021 = utc(2021, 12, 31, 23, 59, 59)?;
+
+    let cfg = make_config(&temp, "THERMO_CORE", "P1A_LOWMEM", "ledger_lm", &inspector);
+    let mut cust = PreregCustodian::seal_or_reseal(
+        cfg.clone(),
+        &SealRequest {
+            attempt_id: "att-lowmem".to_owned(),
+            prereg_sha256: dummy_sha("p1a_lowmem"),
+            data_domain: isolated_domain("p1a_lowmem", "2021-12-31"),
+            thresholds: EconomicThresholds::locked_v7_k2(),
+            scope_max_date_utc: scope_2021,
+            now_utc: utc(2025, 12, 26, 4, 0, 0)?,
+        },
+        &healthy_host,
+        &inspector,
+    )?;
+    let _ = cust.register_all_candidates_pre_return(
+        &clean_candidates()[..1],
+        utc(2025, 12, 26, 4, 1, 0)?,
+        &inspector,
+    )?;
+    cust.arm_single_evaluation(
+        &ArmRequest {
+            one_shot_nonce: "nonce-p1a-lowmem-1234567890".to_owned(),
+            now_utc: utc(2025, 12, 26, 4, 2, 0)?,
+        },
+        &inspector,
+    )?;
+    drop(cust);
+
+    // Low-memory open appends PreCustodianAbort to attempt_history.jsonl WITHOUT updating custodian_state.json.
+    let oom_err = PreregCustodian::open(
+        cfg.clone(),
+        utc(2025, 12, 26, 4, 3, 0)?,
+        &oom_host,
+        &inspector,
+    );
+    assert!(matches!(oom_err, Err(CustodianError::PreCustodianAbort { .. })));
+
+    // Once host memory recovers, reopening MUST succeed (no permanent lockout from tail-equality!).
+    let mut reopened = PreregCustodian::open(
+        cfg,
+        utc(2025, 12, 26, 4, 4, 0)?,
+        &healthy_host,
+        &inspector,
+    )?;
+    let tok = reopened.mark_returns_touched(
+        "att-lowmem",
+        utc(2025, 12, 26, 4, 5, 0)?,
+        &inspector,
+    )?;
+    assert_eq!(tok.attempt_id(), "att-lowmem");
+    Ok(())
+}
+
+#[test]
+fn p1_a_crash_between_ledger_append_and_state_write_blocks_remint() -> TestResult {
+    let temp = TempTestDir::new("p1_a_crash_window")?;
+    let inspector = LocalProcessInspector::new("test-p1a-crash");
+    let mock_host = MockHostResourceProbe::clean(8 * 1024 * 1024 * 1024);
+    let scope_2021 = utc(2021, 12, 31, 23, 59, 59)?;
+
+    let cfg = make_config(&temp, "THERMO_CORE", "P1A_CRASH", "ledger_cr", &inspector);
+    let dom = isolated_domain("p1a_crash", "2021-12-31");
+    let mut cust = PreregCustodian::seal_or_reseal(
+        cfg.clone(),
+        &SealRequest {
+            attempt_id: "att-crash".to_owned(),
+            prereg_sha256: dummy_sha("p1a_crash"),
+            data_domain: dom.clone(),
+            thresholds: EconomicThresholds::locked_v7_k2(),
+            scope_max_date_utc: scope_2021,
+            now_utc: utc(2025, 12, 26, 5, 0, 0)?,
+        },
+        &mock_host,
+        &inspector,
+    )?;
+    let _ = cust.register_all_candidates_pre_return(
+        &clean_candidates()[..1],
+        utc(2025, 12, 26, 5, 1, 0)?,
+        &inspector,
+    )?;
+    cust.arm_single_evaluation(
+        &ArmRequest {
+            one_shot_nonce: "nonce-p1a-crash-1234567890".to_owned(),
+            now_utc: utc(2025, 12, 26, 5, 2, 0)?,
+        },
+        &inspector,
+    )?;
+    drop(cust);
+
+    // Simulate process crash right after Step 1 (attempt_history ReturnsTouched fsynced)
+    // and BEFORE Step 2 (custodian_state.json atomic rename still sits at SingleEvalArmed).
+    let history = AttemptHistoryLedger::new(cfg.attempt_history_path())?;
+    let _ = history.append_event(
+        NewAttemptHistoryEvent {
+            timestamp_utc: utc(2025, 12, 26, 5, 3, 0)?,
+            program_id: "THERMO_CORE".to_owned(),
+            panel_id: "P1A_CRASH".to_owned(),
+            data_domain: dom,
+            attempt_id: "att-crash".to_owned(),
+            event_kind: AttemptHistoryEventKind::ReturnsTouched,
+            returns_touched: true,
+            retired: false,
+            prereg_sha256: Some(dummy_sha("p1a_crash")),
+            thresholds: Some(EconomicThresholds::locked_v7_k2()),
+            thresholds_sha256: None,
+            candidate_ids: vec!["C1_PRIMARY".to_owned()],
+            verdict: None,
+            failed_economic_gates: Vec::new(),
+            incident_id: None,
+            incident_manifest_sha256: None,
+            detail: "simulated crash before custodian_state.json rename".to_owned(),
+        },
+        inspector.self_identity(),
+        &inspector,
+    )?;
+
+    // Reload sees SingleEvalArmed state, yet trying to re-mint ReturnsAccessToken MUST fail closed!
+    let mut reopened = PreregCustodian::open(
+        cfg,
+        utc(2025, 12, 26, 5, 4, 0)?,
+        &mock_host,
+        &inspector,
+    )?;
+    let remint = reopened.mark_returns_touched(
+        "att-crash",
+        utc(2025, 12, 26, 5, 5, 0)?,
+        &inspector,
+    );
+    assert!(
+        matches!(remint, Err(CustodianError::PostReturnResealForbidden { .. })),
+        "expected PostReturnResealForbidden after crash window, got {remint:?}"
+    );
     Ok(())
 }

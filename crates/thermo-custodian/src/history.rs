@@ -850,83 +850,13 @@ impl AttemptHistoryLedger {
         // P1-3: Compiled-in v6 P0-8 permanent retirements apply EVEN on a brand-new empty ledger
         // and regardless of renamed program_id or panel_id.
         check_builtin_permanent_retirements(&canonical_domain)?;
-
-        let mut first_retired: Option<(&str, &str)> = None;
-        let mut first_returns_touched: Option<(&str, &str)> = None;
-        let mut first_domain_blocked: Option<(String, String)> = None;
-        let mut duplicate_attempt = false;
-
-        for entry in &entries {
-            let exact_panel = entry.program_id == program_id && entry.panel_id == panel_id;
-            let entry_touched_returns = entry.returns_touched
-                || entry.event_kind == AttemptHistoryEventKind::ReturnsTouched;
-
-            if exact_panel {
-                if entry.retired && first_retired.is_none() {
-                    first_retired = Some((entry.attempt_id.as_str(), entry.timestamp_utc.as_str()));
-                }
-                if entry_touched_returns && first_returns_touched.is_none() {
-                    first_returns_touched =
-                        Some((entry.attempt_id.as_str(), entry.timestamp_utc.as_str()));
-                }
-                if entry.attempt_id == new_attempt_id {
-                    duplicate_attempt = true;
-                }
-            }
-
-            if (entry.retired || entry_touched_returns)
-                && first_domain_blocked.is_none()
-                && canonical_domain.overlaps_domain(&entry.data_domain)?
-            {
-                let status_tag = if entry.retired {
-                    "retired"
-                } else {
-                    "returns_touched"
-                };
-                first_domain_blocked = Some((
-                    format!(
-                        "prior attempt '{}' ({}/{}) at {}",
-                        entry.attempt_id, entry.program_id, entry.panel_id, entry.timestamp_utc
-                    ),
-                    format!(
-                        "overlaps prior {status_tag} domain {}",
-                        entry.data_domain.summary_label()
-                    ),
-                ));
-            }
-        }
-
-        if let Some((prior_attempt_id, settled_utc)) = first_retired {
-            return Err(CustodianError::PanelRetiredResealForbidden {
-                program_id: program_id.to_owned(),
-                panel_id: panel_id.to_owned(),
-                prior_attempt_id: prior_attempt_id.to_owned(),
-                settled_utc: settled_utc.to_owned(),
-            });
-        }
-        if let Some((prior_attempt_id, returns_touched_utc)) = first_returns_touched {
-            return Err(CustodianError::PostReturnResealForbidden {
-                program_id: program_id.to_owned(),
-                panel_id: panel_id.to_owned(),
-                prior_attempt_id: prior_attempt_id.to_owned(),
-                returns_touched_utc: returns_touched_utc.to_owned(),
-            });
-        }
-        if let Some((blocked_by, reason)) = first_domain_blocked {
-            return Err(CustodianError::DomainRetiredResealForbidden {
-                requested_domain: canonical_domain.summary_label(),
-                blocked_by,
-                reason,
-            });
-        }
-        if duplicate_attempt {
-            return Err(CustodianError::ContractValidation {
-                field: "attempt_id".to_owned(),
-                detail: format!(
-                    "attempt_id '{new_attempt_id}' was already used for ({program_id}, {panel_id})"
-                ),
-            });
-        }
+        ensure_no_prior_touch_or_retirement(
+            &entries,
+            program_id,
+            panel_id,
+            &canonical_domain,
+            Some(new_attempt_id),
+        )?;
         Ok(entries)
     }
 
@@ -989,6 +919,17 @@ impl AttemptHistoryLedger {
             60,
         )?;
         let existing = self.verify_and_read_all()?;
+        // P1-A: Enforce one-shot returns-touch and cross-program domain-overlap exclusion
+        // directly at mark time under the exclusive attempt_history OS lock.
+        if event.event_kind == AttemptHistoryEventKind::ReturnsTouched {
+            ensure_no_prior_touch_or_retirement(
+                &existing,
+                &event.program_id,
+                &event.panel_id,
+                &canonical_domain,
+                None,
+            )?;
+        }
         let (next_seq, prev_sha) = match existing.last() {
             Some(last) => (last.seq.saturating_add(1), last.entry_sha256.clone()),
             None => (1, GENESIS_PREV_SHA256.to_owned()),
@@ -1056,6 +997,100 @@ impl AttemptHistoryLedger {
 pub enum CandidateRole {
     Primary,
     NestedChallenger,
+}
+
+/// Shared invariant helper used by both `check_reseal_allowed` and locked `append_event`
+/// (`P1-A`): rejects any panel that already has a `retired` or `returns_touched` ledger entry,
+/// any overlapping `data_domain` across programs/panels that already touched returns or retired,
+/// and (at seal time) duplicate `attempt_id`s.
+fn ensure_no_prior_touch_or_retirement(
+    entries: &[AttemptHistoryEntry],
+    program_id: &str,
+    panel_id: &str,
+    canonical_domain: &DataDomainKey,
+    check_duplicate_attempt_id: Option<&str>,
+) -> Result<(), CustodianError> {
+    let mut first_retired: Option<(&str, &str)> = None;
+    let mut first_returns_touched: Option<(&str, &str)> = None;
+    let mut first_domain_blocked: Option<(String, String)> = None;
+    let mut duplicate_attempt = false;
+
+    for entry in entries {
+        let exact_panel = entry.program_id == program_id && entry.panel_id == panel_id;
+        let entry_touched_returns = entry.returns_touched
+            || entry.event_kind == AttemptHistoryEventKind::ReturnsTouched;
+
+        if exact_panel {
+            if entry.retired && first_retired.is_none() {
+                first_retired = Some((entry.attempt_id.as_str(), entry.timestamp_utc.as_str()));
+            }
+            if entry_touched_returns && first_returns_touched.is_none() {
+                first_returns_touched =
+                    Some((entry.attempt_id.as_str(), entry.timestamp_utc.as_str()));
+            }
+            if let Some(new_attempt_id) = check_duplicate_attempt_id
+                && entry.attempt_id == new_attempt_id
+            {
+                duplicate_attempt = true;
+            }
+        }
+
+        if (entry.retired || entry_touched_returns)
+            && first_domain_blocked.is_none()
+            && canonical_domain.overlaps_domain(&entry.data_domain)?
+        {
+            let status_tag = if entry.retired {
+                "retired"
+            } else {
+                "returns_touched"
+            };
+            first_domain_blocked = Some((
+                format!(
+                    "prior attempt '{}' ({}/{}) at {}",
+                    entry.attempt_id, entry.program_id, entry.panel_id, entry.timestamp_utc
+                ),
+                format!(
+                    "overlaps prior {status_tag} domain {}",
+                    entry.data_domain.summary_label()
+                ),
+            ));
+        }
+    }
+
+    if let Some((prior_attempt_id, settled_utc)) = first_retired {
+        return Err(CustodianError::PanelRetiredResealForbidden {
+            program_id: program_id.to_owned(),
+            panel_id: panel_id.to_owned(),
+            prior_attempt_id: prior_attempt_id.to_owned(),
+            settled_utc: settled_utc.to_owned(),
+        });
+    }
+    if let Some((prior_attempt_id, returns_touched_utc)) = first_returns_touched {
+        return Err(CustodianError::PostReturnResealForbidden {
+            program_id: program_id.to_owned(),
+            panel_id: panel_id.to_owned(),
+            prior_attempt_id: prior_attempt_id.to_owned(),
+            returns_touched_utc: returns_touched_utc.to_owned(),
+        });
+    }
+    if let Some((blocked_by, reason)) = first_domain_blocked {
+        return Err(CustodianError::DomainRetiredResealForbidden {
+            requested_domain: canonical_domain.summary_label(),
+            blocked_by,
+            reason,
+        });
+    }
+    if duplicate_attempt
+        && let Some(new_attempt_id) = check_duplicate_attempt_id
+    {
+        return Err(CustodianError::ContractValidation {
+            field: "attempt_id".to_owned(),
+            detail: format!(
+                "attempt_id '{new_attempt_id}' was already used for ({program_id}, {panel_id})"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Pre-return specification for a single candidate registered in `trials_v7.jsonl`.

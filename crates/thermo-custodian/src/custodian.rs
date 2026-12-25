@@ -712,13 +712,14 @@ impl SettledReceipt {
 }
 
 /// Configuration for a `PreregCustodian` instance, defaulting `attempt_history_path` to
-/// `DEFAULT_ATTEMPT_HISTORY_PATH` while permitting clean injection for isolated tests.
+/// `DEFAULT_ATTEMPT_HISTORY_PATH`. In production builds `attempt_history_path` is private and
+/// immutable so caller code cannot point a custodian at a fresh ledger (`P1-A`).
 #[derive(Debug, Clone)]
 pub struct CustodianConfig {
     pub program_id: String,
     pub panel_id: String,
     pub ledger_dir: PathBuf,
-    pub attempt_history_path: PathBuf,
+    attempt_history_path: PathBuf,
     pub incident_dir: PathBuf,
     pub workspace_root: PathBuf,
     pub min_free_virt_bytes: u64,
@@ -749,6 +750,11 @@ impl CustodianConfig {
         }
     }
 
+    pub fn attempt_history_path(&self) -> &Path {
+        &self.attempt_history_path
+    }
+
+    #[cfg(any(test, feature = "test-mocks"))]
     pub fn with_attempt_history_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.attempt_history_path = path.into();
         self
