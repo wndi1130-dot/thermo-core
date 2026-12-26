@@ -806,6 +806,188 @@ pub fn scan_bytes_for_date_bounds(
     }
 }
 
+/// Date scanning policy for forward-return files.
+///
+/// - `StrictRawBytes`: default fail-closed raw UTF-8 byte scan (rejects any `2026+` token anywhere).
+/// - `CsvObservationColumn`: validates observation date column strictly `< 2026-01-01` and
+///   `<= scope_max_utc` while allowing `2026+` futures/options contract maturity dates ONLY inside
+///   `allowed_maturity_columns` (and only when `maturity >= obs_date`), while still scanning all
+///   non-maturity columns fail-closed for hidden `2026+` leaks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DateScanPolicy {
+    StrictRawBytes,
+    CsvObservationColumn {
+        date_column: usize,
+        allowed_maturity_columns: Vec<usize>,
+    },
+}
+
+/// Validate extracted UTC timestamps from a binary/compressed market data format (e.g., `.dbn`,
+/// `.dbn.zst`, `.f32` panels) without requiring UTF-8 byte decoding, while still enforcing
+/// `>= 1` timestamp, `<= scope_max_utc`, and `< 2026-01-01`.
+pub fn validate_binary_extracted_timestamps(
+    timestamps: &[DateTime<Utc>],
+    scope_max_utc: DateTime<Utc>,
+    field: &str,
+) -> Result<ScannedFileDateBounds, CustodianError> {
+    let scope_max = validate_utc_datetime_ceiling(scope_max_utc, HARD_MAX_DATE_YYYYMMDD, field)?;
+    if timestamps.is_empty() {
+        return Err(CustodianError::DateCeilingViolation {
+            field: field.to_owned(),
+            detail: "binary extractor returned zero timestamps; refusing blind read".to_owned(),
+        });
+    }
+    let mut min_date: Option<NaiveDate> = None;
+    let mut max_date: Option<NaiveDate> = None;
+    let mut max_ts: Option<DateTime<Utc>> = None;
+    for &ts in timestamps {
+        let checked = validate_utc_datetime_ceiling(ts, HARD_MAX_DATE_YYYYMMDD, field)?;
+        if checked > scope_max {
+            return Err(CustodianError::DateCeilingViolation {
+                field: field.to_owned(),
+                detail: format!(
+                    "binary record timestamp '{}' exceeds active panel ceiling '{}'",
+                    format_utc_rfc3339(checked),
+                    format_utc_rfc3339(scope_max)
+                ),
+            });
+        }
+        let d = checked.date_naive();
+        min_date = Some(min_date.map_or(d, |p| p.min(d)));
+        max_date = Some(max_date.map_or(d, |p| p.max(d)));
+        max_ts = Some(max_ts.map_or(checked, |p| p.max(checked)));
+    }
+    match (min_date, max_date, max_ts) {
+        (Some(min_d), Some(max_d), Some(max_t)) => Ok(ScannedFileDateBounds {
+            min_date: min_d,
+            max_date: max_d,
+            max_timestamp_utc: max_t,
+            date_token_count: timestamps.len(),
+        }),
+        _ => Err(CustodianError::DateCeilingViolation {
+            field: field.to_owned(),
+            detail: "binary extractor produced no valid date bounds".to_owned(),
+        }),
+    }
+}
+
+/// Scan raw return file bytes according to a `DateScanPolicy`.
+pub fn scan_bytes_with_policy(
+    bytes: &[u8],
+    scope_max_utc: DateTime<Utc>,
+    policy: &DateScanPolicy,
+    field: &str,
+) -> Result<ScannedFileDateBounds, CustodianError> {
+    match policy {
+        DateScanPolicy::StrictRawBytes => scan_bytes_for_date_bounds(bytes, scope_max_utc, field),
+        DateScanPolicy::CsvObservationColumn {
+            date_column,
+            allowed_maturity_columns,
+        } => {
+            let scope_max =
+                validate_utc_datetime_ceiling(scope_max_utc, HARD_MAX_DATE_YYYYMMDD, field)?;
+            let text =
+                std::str::from_utf8(bytes).map_err(|e| CustodianError::DateCeilingViolation {
+                    field: field.to_owned(),
+                    detail: format!("CSV file is not valid UTF-8 for date-bound inspection: {e}"),
+                })?;
+            check_no_bracketed_g6_token(text, field)?;
+
+            let mut min_date: Option<NaiveDate> = None;
+            let mut max_date: Option<NaiveDate> = None;
+            let mut max_ts: Option<DateTime<Utc>> = None;
+            let mut count = 0_usize;
+
+            for (row_idx, raw_line) in text.lines().enumerate() {
+                let line = raw_line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let cols: Vec<&str> = line.split(',').collect();
+                let Some(obs_raw) = cols.get(*date_column).map(|s| s.trim()) else {
+                    return Err(CustodianError::DateCeilingViolation {
+                        field: field.to_owned(),
+                        detail: format!(
+                            "CSV row {} missing observation date column {}",
+                            row_idx + 1,
+                            date_column
+                        ),
+                    });
+                };
+                // Skip header row only if row 0 does not begin with a 4-digit year.
+                if row_idx == 0
+                    && !obs_raw
+                        .as_bytes()
+                        .get(0..4)
+                        .is_some_and(|b| b.iter().all(u8::is_ascii_digit))
+                {
+                    continue;
+                }
+                // Observation date column MUST pass strict pre-2026 + scope_max_utc ceiling.
+                let obs_bounds = scan_bytes_for_date_bounds(
+                    obs_raw.as_bytes(),
+                    scope_max,
+                    &format!("{field}.row_{}.obs_date", row_idx + 1),
+                )?;
+                for (col_idx, col_val) in cols.iter().enumerate() {
+                    if col_idx == *date_column {
+                        continue;
+                    }
+                    let val = col_val.trim();
+                    if allowed_maturity_columns.contains(&col_idx) {
+                        // Maturity columns may carry 2026+ contract expiry dates ONLY if
+                        // parseable as YYYY-MM-DD and >= row's observation date (or non-date text).
+                        if val.len() == 10
+                            && let Ok(exp_date) = NaiveDate::parse_from_str(val, "%Y-%m-%d")
+                            && exp_date < obs_bounds.min_date
+                        {
+                            return Err(CustodianError::DateCeilingViolation {
+                                field: field.to_owned(),
+                                detail: format!(
+                                    "CSV row {} maturity '{exp_date}' precedes observation date '{}'",
+                                    row_idx + 1,
+                                    obs_bounds.min_date
+                                ),
+                            });
+                        }
+                    } else if !val.is_empty() {
+                        // Any non-maturity column still fails closed on hidden 2026+ date tokens.
+                        let synthetic = format!("{obs_raw},{val}");
+                        let _ = scan_bytes_for_date_bounds(
+                            synthetic.as_bytes(),
+                            scope_max,
+                            &format!("{field}.row_{}.col_{col_idx}", row_idx + 1),
+                        )?;
+                    }
+                }
+                min_date =
+                    Some(min_date.map_or(obs_bounds.min_date, |p| p.min(obs_bounds.min_date)));
+                max_date =
+                    Some(max_date.map_or(obs_bounds.max_date, |p| p.max(obs_bounds.max_date)));
+                max_ts = Some(max_ts.map_or(obs_bounds.max_timestamp_utc, |p| {
+                    p.max(obs_bounds.max_timestamp_utc)
+                }));
+                count = count.saturating_add(1);
+            }
+
+            match (min_date, max_date, max_ts) {
+                (Some(min_d), Some(max_d), Some(max_t)) if count > 0 => Ok(ScannedFileDateBounds {
+                    min_date: min_d,
+                    max_date: max_d,
+                    max_timestamp_utc: max_t,
+                    date_token_count: count,
+                }),
+                _ => Err(CustodianError::DateCeilingViolation {
+                    field: field.to_owned(),
+                    detail:
+                        "CSV contains zero valid pre-2026 observation rows; refusing blind read"
+                            .to_owned(),
+                }),
+            }
+        }
+    }
+}
+
 /// Ensure a float is finite (`!NaN` and `!Inf`).
 pub fn require_finite(value: f64, field: &str) -> Result<f64, CustodianError> {
     if value.is_finite() {

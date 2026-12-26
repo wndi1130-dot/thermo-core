@@ -27,12 +27,12 @@ pub mod incident;
 pub mod probes;
 
 pub use canonical::{
-    Clock, FakeClock, HARD_MAX_DATE_STR, HARD_MAX_DATE_YYYYMMDD, HARD_MAX_UTC_STR, HardDateCeiling,
-    LocalProcessInspector, Pre2026Ceiling, ProcessIdentity, ProcessInspector,
+    Clock, DateScanPolicy, FakeClock, HARD_MAX_DATE_STR, HARD_MAX_DATE_YYYYMMDD, HARD_MAX_UTC_STR,
+    HardDateCeiling, LocalProcessInspector, Pre2026Ceiling, ProcessIdentity, ProcessInspector,
     ScannedFileDateBounds, SystemClock, WindowsProcessInspector, check_no_bracketed_g6_token,
-    format_utc_rfc3339, guard_non_sealed_path, scan_bytes_for_date_bounds, sha256_file, sha256_hex,
-    validate_date_ceiling, validate_sha256_hex, validate_utc_datetime_ceiling,
-    validate_utc_rfc3339_ceiling,
+    format_utc_rfc3339, guard_non_sealed_path, scan_bytes_for_date_bounds, scan_bytes_with_policy,
+    sha256_file, sha256_hex, validate_binary_extracted_timestamps, validate_date_ceiling,
+    validate_sha256_hex, validate_utc_datetime_ceiling, validate_utc_rfc3339_ceiling,
 };
 pub use custodian::{
     ArmRequest, CustodianAuditEvent, CustodianConfig, CustodianPhase, CustodianRecord,

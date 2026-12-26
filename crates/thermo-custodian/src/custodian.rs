@@ -1,7 +1,7 @@
 use crate::canonical::{
-    CustodianLockGuard, HARD_MAX_DATE_YYYYMMDD, ProcessIdentity, ProcessInspector,
-    atomic_write_json, canonical_sha256, check_no_bracketed_g6_token, format_utc_rfc3339,
-    guard_non_sealed_path, require_finite, sha256_hex, validate_sha256_hex,
+    CustodianLockGuard, DateScanPolicy, HARD_MAX_DATE_YYYYMMDD, ProcessIdentity, ProcessInspector,
+    ScannedFileDateBounds, atomic_write_json, canonical_sha256, check_no_bracketed_g6_token,
+    format_utc_rfc3339, guard_non_sealed_path, require_finite, sha256_hex, validate_sha256_hex,
     validate_utc_datetime_ceiling, validate_utc_rfc3339_ceiling,
 };
 use crate::error::CustodianError;
@@ -40,7 +40,9 @@ pub struct EconomicThresholds {
     pub max_seasonality_r2: f64,
     pub min_net_sharpe: f64,
     pub min_net_t_stat: f64,
-    pub min_spanning_t_stat: f64,
+    /// Optional alpha-spanning t-stat floor (`None` disables alpha-spanning gate for pure
+    /// risk-premia beta mandates so negative empirical spanning `t` does not cause false kill).
+    pub min_spanning_t_stat: Option<f64>,
     pub max_crash_loss_frac: f64,
     pub max_monthly_period_loss_frac: f64,
     pub max_intramonth_shadow_loss_frac: f64,
@@ -58,7 +60,7 @@ impl EconomicThresholds {
             max_seasonality_r2: 0.10,
             min_net_sharpe: 0.75,
             min_net_t_stat: 2.5,
-            min_spanning_t_stat: 2.0,
+            min_spanning_t_stat: Some(2.0),
             max_crash_loss_frac: 0.10,
             max_monthly_period_loss_frac: 0.075,
             max_intramonth_shadow_loss_frac: 0.12,
@@ -84,7 +86,7 @@ impl EconomicThresholds {
             max_seasonality_r2: 0.25,
             min_net_sharpe: 0.30,
             min_net_t_stat: 1.0,
-            min_spanning_t_stat: 0.0,
+            min_spanning_t_stat: None,
             max_crash_loss_frac: 0.30,
             max_monthly_period_loss_frac: 0.12,
             max_intramonth_shadow_loss_frac: 0.18,
@@ -128,12 +130,14 @@ impl EconomicThresholds {
                 detail: format!("threshold must be strictly > 0.0, got {net_t}"),
             });
         }
-        let span_t = require_finite(self.min_spanning_t_stat, "min_spanning_t_stat")?;
-        if span_t < 0.0 {
-            return Err(CustodianError::ContractValidation {
-                field: "min_spanning_t_stat".to_owned(),
-                detail: format!("threshold must be >= 0.0, got {span_t}"),
-            });
+        if let Some(raw_span_t) = self.min_spanning_t_stat {
+            let span_t = require_finite(raw_span_t, "min_spanning_t_stat")?;
+            if span_t < 0.0 {
+                return Err(CustodianError::ContractValidation {
+                    field: "min_spanning_t_stat".to_owned(),
+                    detail: format!("threshold must be >= 0.0 when enabled, got {span_t}"),
+                });
+            }
         }
 
         let unit_open_interval_fields = [
@@ -235,11 +239,6 @@ impl EconomicThresholds {
                 self.min_net_t_stat,
                 baseline.min_net_t_stat,
             ),
-            (
-                "min_spanning_t_stat",
-                self.min_spanning_t_stat,
-                baseline.min_spanning_t_stat,
-            ),
         ];
         for (field, actual, floor) in min_floors {
             if actual < floor {
@@ -250,6 +249,25 @@ impl EconomicThresholds {
                     ),
                 });
             }
+        }
+        match (self.min_spanning_t_stat, baseline.min_spanning_t_stat) {
+            (Some(actual), Some(floor)) if actual < floor => {
+                return Err(CustodianError::ContractValidation {
+                    field: "min_spanning_t_stat".to_owned(),
+                    detail: format!(
+                        "floor {actual} is looser than required baseline minimum {floor}"
+                    ),
+                });
+            }
+            (None, Some(floor)) => {
+                return Err(CustodianError::ContractValidation {
+                    field: "min_spanning_t_stat".to_owned(),
+                    detail: format!(
+                        "cannot disable spanning gate when baseline requires floor >= {floor}"
+                    ),
+                });
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -357,11 +375,10 @@ impl EconomicKillSwitches {
                 thresholds.min_net_t_stat
             ));
         }
-        if spanning_t < thresholds.min_spanning_t_stat {
-            failed.push(format!(
-                "SPANNING_T_STAT({spanning_t:.3} < {:.3})",
-                thresholds.min_spanning_t_stat
-            ));
+        if let Some(min_span) = thresholds.min_spanning_t_stat
+            && spanning_t < min_span
+        {
+            failed.push(format!("SPANNING_T_STAT({spanning_t:.3} < {min_span:.3})"));
         }
         if crash < 0.0 || crash > thresholds.max_crash_loss_frac {
             failed.push(format!(
@@ -1774,20 +1791,81 @@ impl PreregCustodian {
         )
     }
 
+    fn verify_observed_dates_within_declared_domain(
+        &self,
+        auditor: &mut ScopedPathAuditor,
+        bounds: &ScannedFileDateBounds,
+    ) -> Result<(), CustodianError> {
+        let domain_start = self.record.data_domain.date_start_naive()?;
+        let domain_end = self.record.data_domain.date_end_naive()?;
+        if bounds.min_date < domain_start || bounds.max_date > domain_end {
+            auditor.record_date_ceiling_breach();
+            return Err(CustodianError::DateCeilingViolation {
+                field: "custodian.data_domain.actual_vs_declared".to_owned(),
+                detail: format!(
+                    "observed file date range '{}..{}' escapes declared DataDomainKey '{}..{}'",
+                    bounds.min_date, bounds.max_date, domain_start, domain_end
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// Repair #2 + #4 + P1-4 gated forward-return file open: requires a valid matching
-    /// `&ReturnsAccessToken`, opens the file strictly through `ScopedPathAuditor`, and derives
-    /// the true observed date bounds directly from the opened UTF-8/CSV/JSON file bytes (NEVER
-    /// trusting a caller-supplied max date). Fails closed with `DateCeilingViolation` on any
-    /// `2026+` date, any date exceeding `scope_max_date_utc`, or zero observed pre-2026 date tokens.
+    /// `&ReturnsAccessToken`, opens the file strictly through `ScopedPathAuditor`, derives
+    /// the true observed date bounds directly from the opened UTF-8/CSV/JSON file bytes, and
+    /// verifies those observed dates lie strictly inside the declared `DataDomainKey` window.
     pub fn open_forward_returns(
         &self,
         token: &ReturnsAccessToken,
         auditor: &mut ScopedPathAuditor,
         path: &Path,
     ) -> Result<OpenedForwardReturns, CustodianError> {
+        self.open_forward_returns_with_policy(token, auditor, path, &DateScanPolicy::StrictRawBytes)
+    }
+
+    /// Policy-aware gated forward-return open supporting structured CSV observation columns
+    /// with allowed `2026+` futures/options contract maturity columns.
+    pub fn open_forward_returns_with_policy(
+        &self,
+        token: &ReturnsAccessToken,
+        auditor: &mut ScopedPathAuditor,
+        path: &Path,
+        policy: &DateScanPolicy,
+    ) -> Result<OpenedForwardReturns, CustodianError> {
         let scope_max = self.verify_returns_token(token)?;
         auditor.bind_or_verify_token_history_sha256(token.history_entry_sha256())?;
-        let (bytes, bounds, file_sha256) = auditor.read_dated_bytes(path, scope_max)?;
+        let (bytes, bounds, file_sha256) =
+            auditor.read_dated_bytes_with_policy(path, scope_max, policy)?;
+        self.verify_observed_dates_within_declared_domain(auditor, &bounds)?;
+        Ok(OpenedForwardReturns {
+            bytes,
+            min_date_observed: bounds.min_date,
+            max_date_observed: bounds.max_date,
+            max_date_observed_utc: bounds.max_timestamp_utc,
+            date_token_count: bounds.date_token_count,
+            file_sha256,
+        })
+    }
+
+    /// Binary-format gated forward-return open (e.g., Databento `.dbn`/`.dbn.zst`, `.f32` panels)
+    /// verifying caller-extracted record timestamps against `scope_max_date_utc`, `< 2026-01-01`,
+    /// and the declared `DataDomainKey` date range without requiring UTF-8 byte decoding.
+    pub fn open_forward_returns_binary<F>(
+        &self,
+        token: &ReturnsAccessToken,
+        auditor: &mut ScopedPathAuditor,
+        path: &Path,
+        extractor: F,
+    ) -> Result<OpenedForwardReturns, CustodianError>
+    where
+        F: FnOnce(&[u8]) -> Result<Vec<DateTime<Utc>>, String>,
+    {
+        let scope_max = self.verify_returns_token(token)?;
+        auditor.bind_or_verify_token_history_sha256(token.history_entry_sha256())?;
+        let (bytes, bounds, file_sha256) =
+            auditor.read_binary_dated_bytes(path, scope_max, extractor)?;
+        self.verify_observed_dates_within_declared_domain(auditor, &bounds)?;
         Ok(OpenedForwardReturns {
             bytes,
             min_date_observed: bounds.min_date,

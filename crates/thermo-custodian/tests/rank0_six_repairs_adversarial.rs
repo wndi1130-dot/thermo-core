@@ -19,8 +19,7 @@ use thermo_custodian::{
     IncidentManifest, LocalProcessInspector, MOCK_HOST_PROBE_KIND, MockHostResourceProbe,
     NewAttemptHistoryEvent, PRODUCTION_HOST_PROBE_KIND, PreregCustodian, ProbeMeasurementInput,
     ReturnsAccessToken, RuntimeProbeHarness, ScopedPathAuditor, SealRequest, SettleRequest,
-    SettledReceipt,
-    TrialsLedger, V6_P0_8_CLOSURE_RECEIPT_FILE, V6_P0_8_CLOSURE_RECEIPT_SHA256,
+    SettledReceipt, TrialsLedger, V6_P0_8_CLOSURE_RECEIPT_FILE, V6_P0_8_CLOSURE_RECEIPT_SHA256,
     WindowsHostResourceProbe, compute_source_tree_merkle_sha256, resolve_git_head, sha256_file,
     sha256_hex, validate_probe_kind, write_incident_manifest,
 };
@@ -221,7 +220,7 @@ fn read_clean_dated_auditor(
     fs::create_dir_all(data_dir)?;
     let f = data_dir.join("returns_dated_2021.csv");
     if !f.exists() {
-        fs::write(&f, b"date,ret\n2010-06-01,0.001\n2021-12-31,0.002\n")?;
+        fs::write(&f, b"date,ret\n2010-06-06,0.001\n2021-12-31,0.002\n")?;
     }
     let mut auditor = ScopedPathAuditor::new_for_token(vec![data_dir.to_path_buf()], token)?;
     let _ = custodian.open_forward_returns(token, &mut auditor, &f)?;
@@ -439,7 +438,7 @@ fn repair1_clean_economic_pass_and_individual_kill_switches() -> TestResult {
     assert!((thresholds.max_seasonality_r2 - 0.10).abs() < 1e-12);
     assert!((thresholds.min_net_sharpe - 0.75).abs() < 1e-12);
     assert!((thresholds.min_net_t_stat - 2.5).abs() < 1e-12);
-    assert!((thresholds.min_spanning_t_stat - 2.0).abs() < 1e-12);
+    assert_eq!(thresholds.min_spanning_t_stat, Some(2.0));
     assert!((thresholds.max_crash_loss_frac - 0.10).abs() < 1e-12);
     assert!((thresholds.max_monthly_period_loss_frac - 0.075).abs() < 1e-12);
     assert!((thresholds.max_intramonth_shadow_loss_frac - 0.12).abs() < 1e-12);
@@ -4033,10 +4032,13 @@ fn review_fix5_strict_threshold_sanity_bounds_and_at_least_as_strict_check() -> 
         Err(CustodianError::ContractValidation { .. })
     ));
     let mut t_zero_span = locked.clone();
-    t_zero_span.min_spanning_t_stat = 0.0;
+    t_zero_span.min_spanning_t_stat = Some(0.0);
     t_zero_span.validate()?;
+    let mut t_none_span = locked.clone();
+    t_none_span.min_spanning_t_stat = None;
+    t_none_span.validate()?;
     let mut t_neg_span = locked.clone();
-    t_neg_span.min_spanning_t_stat = -0.01;
+    t_neg_span.min_spanning_t_stat = Some(-0.01);
     assert!(matches!(
         t_neg_span.validate(),
         Err(CustodianError::ContractValidation { .. })
@@ -4300,7 +4302,13 @@ fn p1_a_two_live_handles_while_armed_and_snapshot_restore_block_second_token() -
     let mock_host = MockHostResourceProbe::clean(8 * 1024 * 1024 * 1024);
     let scope_2021 = utc(2021, 12, 31, 23, 59, 59)?;
 
-    let cfg = make_config(&temp, "THERMO_CORE", "P1A_TWO_HANDLES", "ledger_h", &inspector);
+    let cfg = make_config(
+        &temp,
+        "THERMO_CORE",
+        "P1A_TWO_HANDLES",
+        "ledger_h",
+        &inspector,
+    );
     let mut handle1 = PreregCustodian::seal_or_reseal(
         cfg.clone(),
         &SealRequest {
@@ -4337,18 +4345,12 @@ fn p1_a_two_live_handles_while_armed_and_snapshot_restore_block_second_token() -
     )?;
 
     // First handle marks returns touched and gets the one-shot token.
-    let _tok1 = handle1.mark_returns_touched(
-        "att-p1a-h1",
-        utc(2025, 12, 26, 1, 3, 0)?,
-        &inspector,
-    )?;
+    let _tok1 =
+        handle1.mark_returns_touched("att-p1a-h1", utc(2025, 12, 26, 1, 3, 0)?, &inspector)?;
 
     // Second live handle (still holding Armed in memory) MUST fail closed under attempt_history lock!
-    let second_mark = handle2.mark_returns_touched(
-        "att-p1a-h1",
-        utc(2025, 12, 26, 1, 4, 0)?,
-        &inspector,
-    );
+    let second_mark =
+        handle2.mark_returns_touched("att-p1a-h1", utc(2025, 12, 26, 1, 4, 0)?, &inspector);
     assert!(
         matches!(
             second_mark,
@@ -4359,17 +4361,10 @@ fn p1_a_two_live_handles_while_armed_and_snapshot_restore_block_second_token() -
 
     // Even restoring the earlier Armed custodian_state.json snapshot on disk MUST NOT allow re-minting!
     fs::write(cfg.custodian_state_path(), &armed_state_snapshot)?;
-    let mut restored = PreregCustodian::open(
-        cfg,
-        utc(2025, 12, 26, 1, 5, 0)?,
-        &mock_host,
-        &inspector,
-    )?;
-    let restored_mark = restored.mark_returns_touched(
-        "att-p1a-h1",
-        utc(2025, 12, 26, 1, 6, 0)?,
-        &inspector,
-    );
+    let mut restored =
+        PreregCustodian::open(cfg, utc(2025, 12, 26, 1, 5, 0)?, &mock_host, &inspector)?;
+    let restored_mark =
+        restored.mark_returns_touched("att-p1a-h1", utc(2025, 12, 26, 1, 6, 0)?, &inspector);
     assert!(
         matches!(
             restored_mark,
@@ -4445,18 +4440,11 @@ fn p1_a_two_armed_attempts_in_separate_ledger_dirs_block_second_mark() -> TestRe
     )?;
 
     // First armed attempt touches returns -> succeeds.
-    let _tok_a = cust_a.mark_returns_touched(
-        "att-p1a-a",
-        utc(2025, 12, 26, 2, 6, 0)?,
-        &inspector,
-    )?;
+    let _tok_a =
+        cust_a.mark_returns_touched("att-p1a-a", utc(2025, 12, 26, 2, 6, 0)?, &inspector)?;
 
     // Second armed attempt (different attempt_id, different ledger_dir) MUST fail closed at mark time!
-    let err_b = cust_b.mark_returns_touched(
-        "att-p1a-b",
-        utc(2025, 12, 26, 2, 7, 0)?,
-        &inspector,
-    );
+    let err_b = cust_b.mark_returns_touched("att-p1a-b", utc(2025, 12, 26, 2, 7, 0)?, &inspector);
     assert!(
         matches!(err_b, Err(CustodianError::PostReturnResealForbidden { .. })),
         "expected PostReturnResealForbidden on second armed attempt, got {err_b:?}"
@@ -4538,19 +4526,14 @@ fn p1_a_overlapping_domain_across_programs_armed_concurrently_blocks_second_mark
         &inspector,
     )?;
 
-    let _tok1 = cust1.mark_returns_touched(
-        "att-prog1",
-        utc(2025, 12, 26, 3, 6, 0)?,
-        &inspector,
-    )?;
+    let _tok1 = cust1.mark_returns_touched("att-prog1", utc(2025, 12, 26, 3, 6, 0)?, &inspector)?;
 
-    let err2 = cust2.mark_returns_touched(
-        "att-prog2",
-        utc(2025, 12, 26, 3, 7, 0)?,
-        &inspector,
-    );
+    let err2 = cust2.mark_returns_touched("att-prog2", utc(2025, 12, 26, 3, 7, 0)?, &inspector);
     assert!(
-        matches!(err2, Err(CustodianError::DomainRetiredResealForbidden { .. })),
+        matches!(
+            err2,
+            Err(CustodianError::DomainRetiredResealForbidden { .. })
+        ),
         "expected DomainRetiredResealForbidden for overlapping domain across programs, got {err2:?}"
     );
     Ok(())
@@ -4599,20 +4582,16 @@ fn p1_a_low_memory_open_then_successful_reopen_does_not_lock_out() -> TestResult
         &oom_host,
         &inspector,
     );
-    assert!(matches!(oom_err, Err(CustodianError::PreCustodianAbort { .. })));
+    assert!(matches!(
+        oom_err,
+        Err(CustodianError::PreCustodianAbort { .. })
+    ));
 
     // Once host memory recovers, reopening MUST succeed (no permanent lockout from tail-equality!).
-    let mut reopened = PreregCustodian::open(
-        cfg,
-        utc(2025, 12, 26, 4, 4, 0)?,
-        &healthy_host,
-        &inspector,
-    )?;
-    let tok = reopened.mark_returns_touched(
-        "att-lowmem",
-        utc(2025, 12, 26, 4, 5, 0)?,
-        &inspector,
-    )?;
+    let mut reopened =
+        PreregCustodian::open(cfg, utc(2025, 12, 26, 4, 4, 0)?, &healthy_host, &inspector)?;
+    let tok =
+        reopened.mark_returns_touched("att-lowmem", utc(2025, 12, 26, 4, 5, 0)?, &inspector)?;
     assert_eq!(tok.attempt_id(), "att-lowmem");
     Ok(())
 }
@@ -4681,19 +4660,15 @@ fn p1_a_crash_between_ledger_append_and_state_write_blocks_remint() -> TestResul
     )?;
 
     // Reload sees SingleEvalArmed state, yet trying to re-mint ReturnsAccessToken MUST fail closed!
-    let mut reopened = PreregCustodian::open(
-        cfg,
-        utc(2025, 12, 26, 5, 4, 0)?,
-        &mock_host,
-        &inspector,
-    )?;
-    let remint = reopened.mark_returns_touched(
-        "att-crash",
-        utc(2025, 12, 26, 5, 5, 0)?,
-        &inspector,
-    );
+    let mut reopened =
+        PreregCustodian::open(cfg, utc(2025, 12, 26, 5, 4, 0)?, &mock_host, &inspector)?;
+    let remint =
+        reopened.mark_returns_touched("att-crash", utc(2025, 12, 26, 5, 5, 0)?, &inspector);
     assert!(
-        matches!(remint, Err(CustodianError::PostReturnResealForbidden { .. })),
+        matches!(
+            remint,
+            Err(CustodianError::PostReturnResealForbidden { .. })
+        ),
         "expected PostReturnResealForbidden after crash window, got {remint:?}"
     );
     Ok(())
@@ -4798,7 +4773,10 @@ fn p1_b_settlement_with_undated_read_bytes_decoy_fails_closed() -> TestResult {
     let dated_csv = data_dir.join("real_2021.csv");
     let decoy_bin = data_dir.join("decoy_unscanned.bin");
     fs::write(&dated_csv, b"date,ret\n2021-12-31,0.001\n")?;
-    fs::write(&decoy_bin, b"opaque binary returns payload without date scan")?;
+    fs::write(
+        &decoy_bin,
+        b"opaque binary returns payload without date scan",
+    )?;
 
     let cfg = make_config(&temp, "THERMO_CORE", "P1B_DECOY", "ledger_dc", &inspector);
     let mut cust = PreregCustodian::seal_or_reseal(
@@ -4913,7 +4891,8 @@ fn p1_b_settlement_with_wrong_token_auditor_fails_closed() -> TestResult {
         },
         &inspector,
     )?;
-    let tok_a = cust_a.mark_returns_touched("att-aud-a", utc(2025, 12, 26, 8, 3, 0)?, &inspector)?;
+    let tok_a =
+        cust_a.mark_returns_touched("att-aud-a", utc(2025, 12, 26, 8, 3, 0)?, &inspector)?;
     let mut auditor_a = read_clean_dated_auditor(&cust_a, &tok_a, &data_dir)?;
 
     let mut cust_b = PreregCustodian::seal_or_reseal(
@@ -4941,7 +4920,8 @@ fn p1_b_settlement_with_wrong_token_auditor_fails_closed() -> TestResult {
         },
         &inspector,
     )?;
-    let tok_b = cust_b.mark_returns_touched("att-aud-b", utc(2025, 12, 26, 8, 7, 0)?, &inspector)?;
+    let tok_b =
+        cust_b.mark_returns_touched("att-aud-b", utc(2025, 12, 26, 8, 7, 0)?, &inspector)?;
 
     // Attempting to reuse auditor_a on cust_b::open_forward_returns MUST fail closed!
     let reuse_err = cust_b.open_forward_returns(
@@ -5011,10 +4991,16 @@ fn p1_b_non_optimizer_optional_admm_none_and_beta_thresholds_settle_cleanly() ->
     beta_thresholds.validate()?;
     assert!((beta_thresholds.max_annualized_friction_bps - 50.0).abs() < 1e-12);
     assert!((beta_thresholds.min_net_sharpe - 0.30).abs() < 1e-12);
-    assert!((beta_thresholds.min_spanning_t_stat - 0.0).abs() < 1e-12);
+    assert_eq!(beta_thresholds.min_spanning_t_stat, None);
     assert!((beta_thresholds.max_crash_loss_frac - 0.30).abs() < 1e-12);
 
-    let cfg = make_config(&temp, "THERMO_CORE", "BETA_TREND_CARRY", "ledger_beta", &inspector);
+    let cfg = make_config(
+        &temp,
+        "THERMO_CORE",
+        "BETA_TREND_CARRY",
+        "ledger_beta",
+        &inspector,
+    );
     let mut cust = PreregCustodian::seal_or_reseal(
         cfg,
         &SealRequest {
@@ -5127,5 +5113,206 @@ fn p1_b_non_optimizer_optional_admm_none_and_beta_thresholds_settle_cleanly() ->
         receipt.runtime_integrity.auditor_history_entry_sha256(),
         proof.bound_history_entry_sha256()
     );
+    Ok(())
+}
+
+#[test]
+fn v9_hardening_all_five_audit_defects_closed_with_regressions() -> TestResult {
+    use thermo_custodian::DateScanPolicy;
+
+    let temp = TempTestDir::new("v9_five_defects")?;
+    let inspector = LocalProcessInspector::new("test-v9-hardening");
+    let mock_host = MockHostResourceProbe::clean(8 * 1024 * 1024 * 1024);
+    let scope_2025 = utc(2025, 12, 31, 23, 59, 59)?;
+    let data_dir = temp.path().join("data_v9");
+    fs::create_dir_all(&data_dir)?;
+
+    // Defect #5: beta_trend_carry_charter() sets min_spanning_t_stat = None so negative empirical
+    // spanning_t_stat (-0.35) settles as Pass instead of false kill; locked_v7_k2() rejects None.
+    let beta_thr = EconomicThresholds::beta_trend_carry_charter();
+    assert_eq!(beta_thr.min_spanning_t_stat, None);
+    let mut neg_span_econ = EconomicKillSwitches {
+        annualized_turnover: 5.5,
+        annualized_friction_bps: 32.0,
+        max_single_day_gap_loss_frac: 0.025,
+        seasonality_r2: 0.05,
+        net_sharpe: 0.45,
+        net_t_stat: 1.80,
+        spanning_t_stat: -0.35,
+        crash_loss_frac: 0.18,
+        worst_monthly_period_loss_frac: 0.07,
+        intramonth_shadow_loss_frac: 0.10,
+        max_single_root_pnl_share: 0.20,
+        additional_economic_failures: Vec::new(),
+    };
+    let beta_eval = neg_span_econ.evaluate(&beta_thr)?;
+    assert_eq!(beta_eval.verdict, EconomicVerdict::Pass);
+    assert!(
+        beta_thr
+            .validate_at_least_as_strict_as(&EconomicThresholds::locked_v7_k2())
+            .is_err()
+    );
+
+    // Arm a custodian with declared domain 2022-01-01..2024-12-31 (strictly inside scope_2025).
+    let cfg = make_config(
+        &temp,
+        "THERMO_V9",
+        "HARDENING_5DEFECTS",
+        "ledger_v9",
+        &inspector,
+    );
+    let mut cust = PreregCustodian::seal_or_reseal(
+        cfg,
+        &SealRequest {
+            attempt_id: "att-v9-hardening-1".to_owned(),
+            prereg_sha256: dummy_sha("v9_hardening"),
+            data_domain: DataDomainKey::new(
+                "binance-free",
+                "crypto-carry",
+                "2022-01-01",
+                "2024-12-31",
+            )?,
+            thresholds: beta_thr.clone(),
+            scope_max_date_utc: scope_2025,
+            now_utc: utc(2025, 12, 26, 10, 0, 0)?,
+        },
+        &mock_host,
+        &inspector,
+    )?;
+    let _ = cust.register_all_candidates_pre_return(
+        &clean_candidates()[..1],
+        utc(2025, 12, 26, 10, 1, 0)?,
+        &inspector,
+    )?;
+    cust.arm_single_evaluation(
+        &ArmRequest {
+            one_shot_nonce: "nonce-v9-hardening-5-defects".to_owned(),
+            now_utc: utc(2025, 12, 26, 10, 2, 0)?,
+        },
+        &inspector,
+    )?;
+    let tok = cust.mark_returns_touched(
+        "att-v9-hardening-1",
+        utc(2025, 12, 26, 10, 3, 0)?,
+        &inspector,
+    )?;
+
+    // Defect #1: Non-UTF-8 binary payload (.dbn / .f32 style) opens cleanly with verified timestamps,
+    // and fails closed if any extracted timestamp reaches 2026+ or escapes declared domain!
+    let bin_ok_path = data_dir.join("panel_2022_2024.dbn");
+    let raw_non_utf8: Vec<u8> = vec![0xFF, 0xFE, 0x00, 0x80, 0xDE, 0xAD, 0xBE, 0xEF];
+    fs::write(&bin_ok_path, &raw_non_utf8)?;
+    let mut auditor = ScopedPathAuditor::new_for_token(vec![data_dir.clone()], &tok)?;
+    let ts_2022 = utc(2022, 6, 15, 0, 0, 0)?;
+    let ts_2024 = utc(2024, 12, 31, 23, 0, 0)?;
+    let opened_bin = cust.open_forward_returns_binary(&tok, &mut auditor, &bin_ok_path, |_| {
+        Ok(vec![ts_2022, ts_2024])
+    })?;
+    assert_eq!(opened_bin.bytes, raw_non_utf8);
+    assert_eq!(opened_bin.date_token_count, 2);
+
+    // Defect #2: Futures CSV with 2026 contract maturity column passes CsvObservationColumn policy
+    // while observation dates remain strictly <= 2024-12-31, and hidden 2026 leaks still fail closed!
+    let fut_csv = data_dir.join("futures_carry_2024.csv");
+    fs::write(
+        &fut_csv,
+        "obs_date,symbol,contract_expiry,ret\n2024-12-30,ES,2026-06-19,0.0012\n2024-12-31,CL,2026-03-20,-0.0005\n",
+    )?;
+    let policy = DateScanPolicy::CsvObservationColumn {
+        date_column: 0,
+        allowed_maturity_columns: vec![2],
+    };
+    let opened_csv =
+        cust.open_forward_returns_with_policy(&tok, &mut auditor, &fut_csv, &policy)?;
+    assert_eq!(opened_csv.date_token_count, 2);
+
+    // Symmetric optional ADMM (None, Some) MUST fail check_all_clean (X-14 P3-2)!
+    let acc = CheckedFixedPointAccumulator::new(0);
+    let report_path = write_clean_report(&temp, "v9_hardening_report.md")?;
+    let bad_sym_admm = RuntimeProbeHarness::measure_and_seal(
+        &ProbeMeasurementInput {
+            program_id: "THERMO_V9".to_owned(),
+            panel_id: "HARDENING_5DEFECTS".to_owned(),
+            attempt_id: "att-v9-hardening-1".to_owned(),
+            trading_days_evaluated: 1096,
+            max_daily_nav_conservation_error: 0.0,
+            nav_tolerance: 1e-10,
+            admm_max_residual: None,
+            admm_tolerance: Some(1e-6),
+            max_date_observed_utc: ts_2024,
+            scope_max_date_utc: scope_2025,
+            report_artifact_path: report_path.clone(),
+            measured_utc: utc(2025, 12, 26, 10, 4, 0)?,
+        },
+        &auditor,
+        &acc,
+        &mock_host,
+    )?;
+    assert!(matches!(
+        bad_sym_admm.check_all_clean(),
+        Err(("ADMM_RESIDUAL", _))
+    ));
+
+    // Defect #3 (declared 2022-01-01..2024-12-31 vs actual 2025-01-10 file date) MUST fail closed
+    // on a separate auditor without tainting the clean one!
+    let escape_csv = data_dir.join("escape_2025.csv");
+    fs::write(
+        &escape_csv,
+        "date,ret\n2024-12-31,0.001\n2025-01-10,0.002\n",
+    )?;
+    let mut taint_auditor = ScopedPathAuditor::new_for_token(vec![data_dir.clone()], &tok)?;
+    assert!(matches!(
+        cust.open_forward_returns(&tok, &mut taint_auditor, &escape_csv),
+        Err(CustodianError::DateCeilingViolation { .. })
+    ));
+    assert_eq!(taint_auditor.date_ceiling_breaches_observed(), 1);
+
+    // Hidden 2026 leak in a non-maturity column MUST still fail closed under CsvObservationColumn!
+    let hidden_leak = data_dir.join("hidden_leak.csv");
+    fs::write(
+        &hidden_leak,
+        "obs_date,note,contract_expiry,ret\n2024-12-31,peek_2026-01-05,2026-06-19,0.01\n",
+    )?;
+    assert!(matches!(
+        cust.open_forward_returns_with_policy(&tok, &mut taint_auditor, &hidden_leak, &policy),
+        Err(CustodianError::DateCeilingViolation { .. })
+    ));
+
+    // Clean auditor settles cleanly with negative spanning_t_stat under beta_trend_carry_charter!
+    let clean_proof = RuntimeProbeHarness::measure_and_seal(
+        &ProbeMeasurementInput {
+            program_id: "THERMO_V9".to_owned(),
+            panel_id: "HARDENING_5DEFECTS".to_owned(),
+            attempt_id: "att-v9-hardening-1".to_owned(),
+            trading_days_evaluated: 1096,
+            max_daily_nav_conservation_error: 0.0,
+            nav_tolerance: 1e-10,
+            admm_max_residual: None,
+            admm_tolerance: None,
+            max_date_observed_utc: ts_2024,
+            scope_max_date_utc: scope_2025,
+            report_artifact_path: report_path,
+            measured_utc: utc(2025, 12, 26, 10, 5, 0)?,
+        },
+        &auditor,
+        &acc,
+        &mock_host,
+    )?;
+    assert!(clean_proof.check_all_clean().is_ok());
+    neg_span_econ.net_sharpe = 0.50;
+    let receipt = cust.settle_evaluation(
+        tok,
+        &clean_proof,
+        &neg_span_econ,
+        &beta_thr,
+        &SettleRequest {
+            receipt_out_path: temp.path().join("receipts").join("v9_hardening_pass.json"),
+            summary: "V9 5-defect custodian hardening clean pass".to_owned(),
+            now_utc: utc(2025, 12, 26, 10, 6, 0)?,
+        },
+        &inspector,
+    )?;
+    receipt.verify_integrity()?;
+    assert_eq!(receipt.verdict, EconomicVerdict::Pass);
     Ok(())
 }

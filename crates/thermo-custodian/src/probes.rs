@@ -1,8 +1,9 @@
 use crate::canonical::{
-    HARD_MAX_DATE_YYYYMMDD, ScannedFileDateBounds, canonical_sha256, check_no_bracketed_g6_token,
-    format_utc_rfc3339, guard_non_sealed_path, has_forbidden_data_path_pattern, require_finite,
-    run_command_with_timeout, scan_bytes_for_date_bounds, sha256_file, sha256_hex,
-    validate_sha256_hex, validate_utc_datetime_ceiling,
+    DateScanPolicy, HARD_MAX_DATE_YYYYMMDD, ScannedFileDateBounds, canonical_sha256,
+    check_no_bracketed_g6_token, format_utc_rfc3339, guard_non_sealed_path,
+    has_forbidden_data_path_pattern, require_finite, run_command_with_timeout,
+    scan_bytes_with_policy, sha256_file, sha256_hex, validate_binary_extracted_timestamps,
+    validate_sha256_hex, validate_utc_datetime_ceiling, validate_utc_rfc3339_ceiling,
 };
 use crate::error::CustodianError;
 use chrono::{DateTime, NaiveDate, Utc};
@@ -83,7 +84,8 @@ pub struct BlockedPathAudit {
 /// Safe-Rust file access wrapper that canonicalizes/normalizes every path, rejects and
 /// permanently counts any path outside configured `allowed_roots` OR matching `2026` /
 /// `holdout` / `sealed` patterns, and hashes every permitted read (`Repair #4`).
-#[derive(Debug, Clone)]
+/// Deliberately non-`Clone` (`X-14 P2-1`) so monotonic taint counters cannot be snapshotted.
+#[derive(Debug)]
 pub struct ScopedPathAuditor {
     allowed_roots: Vec<PathBuf>,
     opened_files: Vec<OpenedFileAudit>,
@@ -324,14 +326,18 @@ impl ScopedPathAuditor {
         Ok(bytes)
     }
 
+    pub(crate) fn record_date_ceiling_breach(&mut self) {
+        self.date_ceiling_breaches_observed = self.date_ceiling_breaches_observed.saturating_add(1);
+    }
+
     /// Read return file bytes strictly through the allowlist/2026/holdout/sealed barrier,
-    /// record SHA-256, and directly scan the opened file bytes for `YYYY-MM-DD` date tokens
-    /// (`P1-4` + `P1-B`: `pub(crate)` so forward returns MUST pass through
-    /// `PreregCustodian::open_forward_returns` with a verified `ReturnsAccessToken`).
-    pub(crate) fn read_dated_bytes(
+    /// record SHA-256, and directly scan the opened file bytes using `DateScanPolicy`
+    /// (`pub(crate)` so forward returns MUST pass through `PreregCustodian`).
+    pub(crate) fn read_dated_bytes_with_policy(
         &mut self,
         path: &Path,
         scope_max_utc: DateTime<Utc>,
+        policy: &DateScanPolicy,
     ) -> Result<(Vec<u8>, ScannedFileDateBounds, String), CustodianError> {
         let canon = self.resolve_and_validate(path)?;
         let bytes = fs::read(&canon).map_err(|e| CustodianError::Io {
@@ -348,9 +354,10 @@ impl ScopedPathAuditor {
             sha256: digest.clone(),
             byte_len,
         });
-        match scan_bytes_for_date_bounds(
+        match scan_bytes_with_policy(
             &bytes,
             scope_max_utc,
+            policy,
             "scoped_path_auditor.read_dated_bytes",
         ) {
             Ok(bounds) => {
@@ -374,6 +381,68 @@ impl ScopedPathAuditor {
             Err(err @ CustodianError::SealedPathBlocked { .. }) => {
                 self.sealed_or_holdout_paths_touched =
                     self.sealed_or_holdout_paths_touched.saturating_add(1);
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Read binary/non-UTF-8 market data bytes (e.g., `.dbn`, `.dbn.zst`, `.f32`) through the
+    /// path firewall and SHA-256 audit log, validating timestamps extracted by a caller-supplied
+    /// deterministic decoder against `scope_max_utc` and `< 2026-01-01`.
+    pub(crate) fn read_binary_dated_bytes<F>(
+        &mut self,
+        path: &Path,
+        scope_max_utc: DateTime<Utc>,
+        extractor: F,
+    ) -> Result<(Vec<u8>, ScannedFileDateBounds, String), CustodianError>
+    where
+        F: FnOnce(&[u8]) -> Result<Vec<DateTime<Utc>>, String>,
+    {
+        let canon = self.resolve_and_validate(path)?;
+        let bytes = fs::read(&canon).map_err(|e| CustodianError::Io {
+            path: canon.display().to_string(),
+            message: e.to_string(),
+        })?;
+        let byte_len = u64::try_from(bytes.len()).map_err(|_| CustodianError::Io {
+            path: canon.display().to_string(),
+            message: "file size overflow".to_owned(),
+        })?;
+        let digest = sha256_hex(&bytes);
+        self.opened_files.push(OpenedFileAudit {
+            canonical_path: canon.display().to_string(),
+            sha256: digest.clone(),
+            byte_len,
+        });
+        let timestamps = extractor(&bytes).map_err(|detail| {
+            self.date_ceiling_breaches_observed =
+                self.date_ceiling_breaches_observed.saturating_add(1);
+            CustodianError::DateCeilingViolation {
+                field: "scoped_path_auditor.read_binary_dated_bytes".to_owned(),
+                detail: format!("binary timestamp extraction failed: {detail}"),
+            }
+        })?;
+        match validate_binary_extracted_timestamps(
+            &timestamps,
+            scope_max_utc,
+            "scoped_path_auditor.read_binary_dated_bytes",
+        ) {
+            Ok(bounds) => {
+                self.max_observed_data_date = Some(
+                    self.max_observed_data_date
+                        .map_or(bounds.max_date, |prev| prev.max(bounds.max_date)),
+                );
+                self.max_observed_data_timestamp_utc = Some(
+                    self.max_observed_data_timestamp_utc
+                        .map_or(bounds.max_timestamp_utc, |prev| {
+                            prev.max(bounds.max_timestamp_utc)
+                        }),
+                );
+                Ok((bytes, bounds, digest))
+            }
+            Err(err @ CustodianError::DateCeilingViolation { .. }) => {
+                self.date_ceiling_breaches_observed =
+                    self.date_ceiling_breaches_observed.saturating_add(1);
                 Err(err)
             }
             Err(err) => Err(err),
@@ -430,8 +499,8 @@ fn normalize_path_key(path: &Path) -> String {
 }
 
 /// Real checked `i128` fixed-point accumulator whose monotonic `overflow_count` feeds directly
-/// into `MeasuredRuntimeProof` (`Repair #4`). Cannot be reset after an overflow occurs.
-#[derive(Debug, Clone)]
+/// into `MeasuredRuntimeProof` (`Repair #4`). Cannot be reset or cloned after creation (`X-14 P2-1`).
+#[derive(Debug)]
 pub struct CheckedFixedPointAccumulator {
     value: i128,
     overflow_count: u64,
@@ -558,7 +627,7 @@ mod sealed {
 }
 
 /// Sealed host resource & child-process probe trait (`Repair #4` + `P1-4`).
-/// Cannot be implemented outside `thermo-v7-custodian`, preventing external callers from
+/// Cannot be implemented outside `thermo-custodian`, preventing external callers from
 /// spoofing `WindowsHostResourceProbe` in production builds.
 pub trait HostResourceProbe: sealed::Sealed + Send + Sync {
     fn probe_kind(&self) -> &'static str;
@@ -923,9 +992,7 @@ impl RuntimeIntegritySnapshot {
             (res, tol) => {
                 return Err((
                     "ADMM_RESIDUAL",
-                    format!(
-                        "incomplete optional ADMM pair: residual={res:?}, tol={tol:?}"
-                    ),
+                    format!("incomplete optional ADMM pair: residual={res:?}, tol={tol:?}"),
                 ));
             }
         }
@@ -943,6 +1010,44 @@ impl RuntimeIntegritySnapshot {
                 "DATE_CEILING_LE_2025_12_31",
                 format!(
                     "max_date_observed_utc='{}' failed scanned date ceiling '{}'",
+                    self.max_date_observed_utc, self.scope_max_date_utc
+                ),
+            ));
+        }
+        // X-14 P2-4: Offline receipt verification also enforces P1-B snapshot invariants
+        // (at least 1 audited file open, valid bound token SHA-256, and RFC3339 ceiling order).
+        if self.opened_file_count == 0 {
+            return Err((
+                "OPENED_FILE_COUNT_GT_0",
+                "zero audited return files opened in snapshot".to_owned(),
+            ));
+        }
+        match &self.auditor_history_entry_sha256 {
+            Some(bound) if validate_sha256_hex(bound, "auditor_history_entry_sha256").is_ok() => {}
+            other => {
+                return Err((
+                    "AUDITOR_TOKEN_BINDING_MISSING",
+                    format!("missing or invalid auditor_history_entry_sha256: {other:?}"),
+                ));
+            }
+        }
+        let obs_dt = validate_utc_rfc3339_ceiling(
+            &self.max_date_observed_utc,
+            HARD_MAX_DATE_YYYYMMDD,
+            "snapshot.max_date_observed_utc",
+        )
+        .map_err(|e| ("DATE_CEILING_LE_2025_12_31", e.to_string()))?;
+        let scope_dt = validate_utc_rfc3339_ceiling(
+            &self.scope_max_date_utc,
+            HARD_MAX_DATE_YYYYMMDD,
+            "snapshot.scope_max_date_utc",
+        )
+        .map_err(|e| ("DATE_CEILING_LE_2025_12_31", e.to_string()))?;
+        if obs_dt > scope_dt {
+            return Err((
+                "DATE_CEILING_LE_2025_12_31",
+                format!(
+                    "max_date_observed_utc='{}' exceeds scope_max_date_utc='{}'",
                     self.max_date_observed_utc, self.scope_max_date_utc
                 ),
             ));

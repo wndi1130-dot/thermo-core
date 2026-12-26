@@ -174,6 +174,14 @@ impl DataDomainKey {
         Ok(())
     }
 
+    pub fn date_start_naive(&self) -> Result<NaiveDate, CustodianError> {
+        validate_date_ceiling(
+            self.date_start.trim(),
+            HARD_MAX_DATE_YYYYMMDD,
+            "data_domain.date_start",
+        )
+    }
+
     pub fn date_end_naive(&self) -> Result<NaiveDate, CustodianError> {
         validate_date_ceiling(
             self.date_end.trim(),
@@ -919,16 +927,28 @@ impl AttemptHistoryLedger {
             60,
         )?;
         let existing = self.verify_and_read_all()?;
-        // P1-A: Enforce one-shot returns-touch and cross-program domain-overlap exclusion
-        // directly at mark time under the exclusive attempt_history OS lock.
-        if event.event_kind == AttemptHistoryEventKind::ReturnsTouched {
-            ensure_no_prior_touch_or_retirement(
-                &existing,
-                &event.program_id,
-                &event.panel_id,
-                &canonical_domain,
-                None,
-            )?;
+        // P1-A + X-14 P2-2: Enforce one-shot returns-touch, cross-program domain-overlap exclusion,
+        // and duplicate Seal TOCTOU prevention directly under the exclusive attempt_history OS lock.
+        match event.event_kind {
+            AttemptHistoryEventKind::ReturnsTouched => {
+                ensure_no_prior_touch_or_retirement(
+                    &existing,
+                    &event.program_id,
+                    &event.panel_id,
+                    &canonical_domain,
+                    None,
+                )?;
+            }
+            AttemptHistoryEventKind::Seal => {
+                ensure_no_prior_touch_or_retirement(
+                    &existing,
+                    &event.program_id,
+                    &event.panel_id,
+                    &canonical_domain,
+                    Some(&event.attempt_id),
+                )?;
+            }
+            _ => {}
         }
         let (next_seq, prev_sha) = match existing.last() {
             Some(last) => (last.seq.saturating_add(1), last.entry_sha256.clone()),
@@ -1017,8 +1037,8 @@ fn ensure_no_prior_touch_or_retirement(
 
     for entry in entries {
         let exact_panel = entry.program_id == program_id && entry.panel_id == panel_id;
-        let entry_touched_returns = entry.returns_touched
-            || entry.event_kind == AttemptHistoryEventKind::ReturnsTouched;
+        let entry_touched_returns =
+            entry.returns_touched || entry.event_kind == AttemptHistoryEventKind::ReturnsTouched;
 
         if exact_panel {
             if entry.retired && first_retired.is_none() {
@@ -1080,9 +1100,7 @@ fn ensure_no_prior_touch_or_retirement(
             reason,
         });
     }
-    if duplicate_attempt
-        && let Some(new_attempt_id) = check_duplicate_attempt_id
-    {
+    if duplicate_attempt && let Some(new_attempt_id) = check_duplicate_attempt_id {
         return Err(CustodianError::ContractValidation {
             field: "attempt_id".to_owned(),
             detail: format!(
