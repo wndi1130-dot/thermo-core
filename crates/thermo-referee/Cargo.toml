@@ -3,7 +3,13 @@ name = "thermo-referee"
 version = "0.3.0"
 edition.workspace = true
 license.workspace = true
-description = "CPU-only deterministic Point-in-Time (PiT) DAG provenance verifier and Ramdas (2023) anytime-valid E-Process RLVR gate for quantitative research and financial AI agents"
+rust-version = "1.85"
+description = "Zero-config Rust look-ahead leakage linter (Python/Jupyter + SARIF), Point-in-Time DAG verifier, and adaptive ONS/Grid anytime-valid E-Process RLVR gate"
+readme = "README.md"
+repository = "https://github.com/wndi1130-dot/thermo-core"
+documentation = "https://docs.rs/thermo-referee"
+keywords = ["quant", "backtesting", "lookahead", "e-values", "linter"]
+categories = ["command-line-utilities", "development-tools::testing", "science"]
 
 [dependencies]
 chrono.workspace = true

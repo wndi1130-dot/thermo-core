@@ -37,6 +37,7 @@ jobs:
           cargo build --release -p thermo-referee
           BIN="target/release/thermo-referee"
           if [ "${{ runner.os }}" = "Windows" ]; then BIN="target/release/thermo-referee.exe"; fi
+          "$BIN" --version
           "$BIN" demo
           set +e
           "$BIN" scan examples/lookahead_illusion --format sarif > referee.sarif
@@ -46,11 +47,18 @@ jobs:
             echo "Expected exit 2 on leaky examples, got $SCAN_CODE"
             exit 1
           fi
+          set +e
+          "$BIN" scan --fail-on high examples/lookahead_illusion/01_unlagged_close_leaky.py examples/lookahead_illusion/02_centered_ma_leaky.py
+          MULTI_CODE=$?
+          set -e
+          if [ "$MULTI_CODE" -ne 2 ]; then
+            echo "Expected exit 2 on multi-path leaky scan, got $MULTI_CODE"
+            exit 1
+          fi
           python -c "import json; s=json.load(open('referee.sarif', encoding='utf-8')); assert s['version']=='2.1.0' and len(s['runs'][0]['results'])==6"
-          for f in examples/lookahead_illusion/*_pit.py; do
-            "$BIN" scan "$f" --fail-on medium
-          done
-          REFEREE_BIN="$BIN" python -c "import os, sys; sys.path.insert(0, 'python'); from thermo_pit import PitSession; s=PitSession('ci'); s.add_vintage('c', event_time_utc='2023-12-31T23:59:59Z', release_time_utc='2024-02-13T13:30:00Z', vintage_id='v1'); s.add_decision('d', parents=['c'], decision_cutoff_utc='2024-01-31T21:00:00Z'); code, out = s.verify_with_referee([os.environ['REFEREE_BIN'], 'check', '-', '--json']); assert code==2 and out['verdict']=='LEAK', (code, out)"
+          "$BIN" scan --fail-on medium examples/lookahead_illusion/*_pit.py
+          THERMO_REFEREE_BIN="$BIN" python -c "import sys; sys.path.insert(0, 'python'); import thermo_referee; from thermo_pit import PitSession; c, r = thermo_referee.scan('examples/lookahead_illusion', fmt='json'); assert c==2 and len(r['findings'])==6; s=PitSession('ci'); s.add_vintage('c', event_time_utc='2023-12-31T23:59:59Z', release_time_utc='2024-02-13T13:30:00Z', vintage_id='v1'); s.add_decision('d', parents=['c'], decision_cutoff_utc='2024-01-31T21:00:00Z'); code, out = s.verify_with_referee(); assert code==2 and out['verdict']=='LEAK', (code, out)"
+          cargo publish -p thermo-referee --dry-run --locked
           set +e
           printf '0,0.01\n1,-0.02\n' | "$BIN" gate -
           IDX_CODE=$?

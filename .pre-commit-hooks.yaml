@@ -1,0 +1,7 @@
+- id: thermo-referee-scan
+  name: thermo-referee look-ahead leakage linter
+  description: Zero-config Rust static look-ahead & data-leakage linter for Python backtests and Jupyter notebooks (TR001-TR012)
+  entry: thermo-referee scan
+  language: python
+  types_or: [python, jupyter]
+  args: ["--fail-on", "high"]

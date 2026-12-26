@@ -6,20 +6,53 @@
 
 ---
 
-## Try It in 15 Seconds (Zero Config, Any Python Repo or `.ipynb`)
+## Install & Try It in 15 Seconds (Zero Config, Any Python Repo or `.ipynb`)
+
+### Option A: Prebuilt 3-OS Python Wheel & Standalone Binaries (`v0.3.0`, Zero Rust Toolchain)
+Download the prebuilt `.whl` (bundles the native `thermo-referee` binary + zero-dep `thermo_referee` Python package) or standalone Linux / macOS / Windows executable from **[GitHub Releases `v0.3.0`](https://github.com/wndi1130-dot/thermo-core/releases/tag/v0.3.0)**:
 
 ```bash
+# Install directly from a v0.3.0 wheel (bundles `thermo-referee` CLI + `import thermo_referee`)
+pip install https://github.com/wndi1130-dot/thermo-core/releases/download/v0.3.0/thermo_referee-0.3.0-<platform_tag>.whl
+
+# Or install the Rust CLI directly via Cargo
+cargo install --git https://github.com/wndi1130-dot/thermo-core --tag v0.3.0 thermo-referee
+```
+
+### Option B: `pre-commit` Hook (Block Look-Ahead Leaks Before Every Commit)
+```yaml
+# .pre-commit-config.yaml
+repos:
+  - repo: https://github.com/wndi1130-dot/thermo-core
+    rev: v0.3.0
+    hooks:
+      - id: thermo-referee-scan
+```
+
+### Quickstart CLI & Python API
+```bash
 # 1. Scan any Python backtest script, notebook (.ipynb), or repository for 12 look-ahead traps (TR001–TR012)
-cargo run --release -p thermo-referee -- scan examples/lookahead_illusion
-cargo run --release -p thermo-referee -- scan examples/lookahead_illusion --format sarif > referee.sarif
+thermo-referee scan examples/lookahead_illusion
+thermo-referee scan examples/lookahead_illusion --format sarif > referee.sarif
 
 # 2. Pipe a zero-dependency Python CPI-revision backtest trace straight into the PiT DAG verifier
-python crates/thermo-referee/examples/emit_macro_revision_trace.py --mode leaky | cargo run --release -p thermo-referee -- check - --json
-python crates/thermo-referee/examples/emit_macro_revision_trace.py --mode pit   | cargo run --release -p thermo-referee -- check - --json
+python crates/thermo-referee/examples/emit_macro_revision_trace.py --mode leaky | thermo-referee check - --json
+python crates/thermo-referee/examples/emit_macro_revision_trace.py --mode pit   | thermo-referee check - --json
 
 # 3. Run 5 canonical adversarial PiT fixtures + Ramdas (2023) E-Process RLVR gate + exact S3 CPU benchmark
-cargo run --release -p thermo-referee -- demo
-cargo run --release -p thermo-referee -- bench --days 1000 --features 20 --runs 11
+thermo-referee demo
+thermo-referee bench --days 1000 --features 20 --runs 11
+```
+
+```python
+import thermo_referee
+
+# Static scan (returns exit code 2 on leaks, 0 when clean)
+code, report = thermo_referee.scan("examples/lookahead_illusion")
+
+# Black-box F_t-measurability causality oracle (works on any strategy_fn(df))
+probe = thermo_referee.probe_causality(my_strategy_fn, df)
+assert probe.verdict == "PASS", probe.reason
 ```
 
 ---

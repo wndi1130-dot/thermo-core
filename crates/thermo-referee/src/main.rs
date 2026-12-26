@@ -7,23 +7,26 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::process::ExitCode;
 use thermo_referee::{
-    EProcessSpec, PlanGraph, RefereeVerdict, Severity, benchmark_incremental_vs_rescan,
+    EProcessSpec, PlanGraph, RefereeVerdict, ScanReport, Severity, benchmark_incremental_vs_rescan,
     build_demo_fixtures, evaluate_combined_eprocess, evaluate_ebh_fdr,
     evaluate_ons_betting_eprocess, evaluate_ramdas_eprocess, evaluate_rlvr_gate, render_human,
     render_sarif, scan_path_with_options, verify_plan_graph,
 };
 
+fn usage_text() -> &'static str {
+    "thermo-referee — Deterministic Point-in-Time (PiT) Leakage Linter, DAG Verifier & E-Process CLI\n\
+     Usage:\n\
+       thermo-referee scan [--format human|json|sarif] [--fail-on critical|high|medium] [--include-tests] <file_or_dir>...\n\
+       thermo-referee demo\n\
+       thermo-referee check <plan.json | -> [--json]\n\
+       thermo-referee gate <returns.csv | -> [--method grid|ons|combined] [--ret-col NAME] [--bench-col NAME] [--downside-bound 0.02] [--family-size 1] [--alpha 0.05] [--hurdle-annual 0.0] [--days-per-year 365.25]\n\
+       thermo-referee ebh <evalues.csv | -> [--alpha 0.05] [--family-size M]\n\
+       thermo-referee bench [--days 500] [--features 20] [--runs 11]\n\
+       thermo-referee --version | --help"
+}
+
 fn print_usage() {
-    eprintln!(
-        "thermo-referee — Deterministic Point-in-Time (PiT) Leakage Linter, DAG Verifier & E-Process CLI\n\
-         Usage:\n\
-           thermo-referee scan <file_or_dir> [--format human|json|sarif] [--fail-on critical|high|medium] [--include-tests]\n\
-           thermo-referee demo\n\
-           thermo-referee check <plan.json | -> [--json]\n\
-           thermo-referee gate <returns.csv | -> [--method grid|ons|combined] [--ret-col NAME] [--bench-col NAME] [--downside-bound 0.02] [--family-size 1] [--alpha 0.05] [--hurdle-annual 0.0] [--days-per-year 365.25]\n\
-           thermo-referee ebh <evalues.csv | -> [--alpha 0.05] [--family-size M]\n\
-           thermo-referee bench [--days 500] [--features 20] [--runs 11]"
-    );
+    eprintln!("{}", usage_text());
 }
 
 fn cmd_demo() -> ExitCode {
@@ -623,16 +626,24 @@ fn cmd_bench(args: &[String]) -> ExitCode {
 }
 
 fn cmd_scan(args: &[String]) -> ExitCode {
-    let Some(target) = args.first() else {
-        print_usage();
-        return ExitCode::from(1);
-    };
     let mut format = "human";
     let mut fail_on = Severity::High;
     let mut include_tests = false;
-    let mut i = 1usize;
+    let mut targets: Vec<&str> = Vec::new();
+    let mut after_double_dash = false;
+    let mut i = 0usize;
     while i < args.len() {
-        match args[i].as_str() {
+        let arg = args[i].as_str();
+        if after_double_dash {
+            targets.push(arg);
+            i += 1;
+            continue;
+        }
+        match arg {
+            "--" => {
+                after_double_dash = true;
+                i += 1;
+            }
             "--format" if i + 1 < args.len() => {
                 format = args[i + 1].as_str();
                 i += 2;
@@ -653,20 +664,54 @@ fn cmd_scan(args: &[String]) -> ExitCode {
                 include_tests = true;
                 i += 1;
             }
-            other => {
+            "--help" | "-h" => {
+                println!("{}", usage_text());
+                return ExitCode::SUCCESS;
+            }
+            other if other.starts_with('-') => {
                 eprintln!("unknown or incomplete scan option '{other}'");
                 return ExitCode::from(1);
+            }
+            path_arg => {
+                targets.push(path_arg);
+                i += 1;
             }
         }
     }
 
-    let report = match scan_path_with_options(Path::new(target), include_tests) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("scan error: {e}");
-            return ExitCode::from(1);
-        }
+    if targets.is_empty() {
+        print_usage();
+        return ExitCode::from(1);
+    }
+
+    let mut report = ScanReport {
+        files_scanned: 0,
+        lines_scanned: 0,
+        elapsed_ms: 0.0,
+        critical_count: 0,
+        high_count: 0,
+        medium_count: 0,
+        skipped_files: Vec::new(),
+        findings: Vec::new(),
     };
+    for target in &targets {
+        match scan_path_with_options(Path::new(target), include_tests) {
+            Ok(r) => {
+                report.files_scanned += r.files_scanned;
+                report.lines_scanned += r.lines_scanned;
+                report.elapsed_ms += r.elapsed_ms;
+                report.critical_count += r.critical_count;
+                report.high_count += r.high_count;
+                report.medium_count += r.medium_count;
+                report.skipped_files.extend(r.skipped_files);
+                report.findings.extend(r.findings);
+            }
+            Err(e) => {
+                eprintln!("scan error ({target}): {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
 
     match format {
         "human" => print!("{}", render_human(&report)),
@@ -704,6 +749,14 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     };
     match cmd {
+        "--version" | "-V" => {
+            println!("thermo-referee {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        "--help" | "-h" | "help" => {
+            println!("{}", usage_text());
+            ExitCode::SUCCESS
+        }
         "scan" => cmd_scan(&args[2..]),
         "demo" => cmd_demo(),
         "check" => cmd_check(&args[2..]),

@@ -1,3 +1,8 @@
 /target/
+/dist/
+/.venv*/
 /00_인계.md
 /verify_infra/
+*.egg-info/
+__pycache__/
+.pytest_cache/

@@ -1,0 +1,171 @@
+name: Release (3-OS Wheels, Binaries & GitHub Release)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-wheels:
+    name: Wheel (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64
+            manylinux: auto
+          - os: macos-latest
+            target: aarch64
+            manylinux: ""
+          - os: windows-latest
+            target: x64
+            manylinux: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Python wheel with maturin
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --out dist
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+      - name: Smoke-test built wheel in clean venv
+        shell: bash
+        run: |
+          python -m venv .smoke_venv
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            VENV_PY=".smoke_venv/Scripts/python.exe"
+            VENV_BIN=".smoke_venv/Scripts/thermo-referee.exe"
+          else
+            VENV_PY=".smoke_venv/bin/python"
+            VENV_BIN=".smoke_venv/bin/thermo-referee"
+          fi
+          "$VENV_PY" -m pip install --no-deps dist/*.whl
+          "$VENV_BIN" --version
+          "$VENV_BIN" demo
+          set +e
+          "$VENV_BIN" scan --fail-on high examples/lookahead_illusion/01_unlagged_close_leaky.py examples/lookahead_illusion/02_centered_ma_leaky.py
+          LEAK_RC=$?
+          set -e
+          if [ "$LEAK_RC" -ne 2 ]; then
+            echo "Expected exit 2 on leaky pair, got $LEAK_RC"
+            exit 1
+          fi
+          "$VENV_BIN" scan --fail-on medium examples/lookahead_illusion/01_unlagged_close_pit.py examples/lookahead_illusion/02_centered_ma_pit.py
+          "$VENV_PY" -c "import thermo_referee; c, rep = thermo_referee.scan('examples/lookahead_illusion', fmt='json'); assert c == 2 and len(rep['findings']) == 6, (c, len(rep['findings'])); s = thermo_referee.PitSession('rel'); s.add_vintage('c', event_time_utc='2023-12-31T23:59:59Z', release_time_utc='2024-02-13T13:30:00Z', vintage_id='v1'); s.add_decision('d', parents=['c'], decision_cutoff_utc='2024-01-31T21:00:00Z'); c2, r2 = s.verify_with_referee(); assert c2 == 2 and r2['verdict'] == 'LEAK', (c2, r2); print('WHEEL SMOKE TEST OK:', thermo_referee.__version__)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}-${{ matrix.target }}
+          path: dist/*.whl
+
+  build-sdist:
+    name: Python sdist & crates.io package check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify crates.io package dry-run
+        run: cargo publish -p thermo-referee --dry-run --locked
+      - name: Build Python sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-sdist
+          path: dist/*.tar.gz
+
+  build-binaries:
+    name: Standalone binary (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            ext: ""
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary
+        run: cargo build --release --locked -p thermo-referee
+      - name: Package standalone archive
+        shell: bash
+        run: |
+          mkdir -p dist-bin stage
+          TAG="${GITHUB_REF_NAME:-dev}"
+          cp "target/release/thermo-referee${{ matrix.ext }}" stage/
+          cp LICENSE crates/thermo-referee/README.md stage/
+          NAME="thermo-referee-${TAG}-${{ matrix.target }}"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            powershell -Command "Compress-Archive -Path stage/* -DestinationPath dist-bin/${NAME}.zip -Force"
+          else
+            tar -czf "dist-bin/${NAME}.tar.gz" -C stage .
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: dist-bin/*
+
+  github-release:
+    name: Publish GitHub Release
+    needs: [build-wheels, build-sdist, build-binaries]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Compute SHA256SUMS
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*
+
+  publish-pypi:
+    name: Publish to PyPI (Trusted Publisher, opt-in via vars.ENABLE_PYPI)
+    needs: [build-wheels, build-sdist]
+    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          path: pypi-dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-sdist
+          path: pypi-dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: pypi-dist/

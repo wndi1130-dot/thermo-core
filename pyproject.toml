@@ -1,0 +1,51 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "thermo-referee"
+version = "0.3.0"
+description = "Zero-config Rust look-ahead leakage linter (Python/Jupyter + SARIF), Point-in-Time DAG verifier, adaptive ONS/Grid E-Process RLVR gate, and black-box causality oracle"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [{ name = "thermo-core contributors" }]
+keywords = [
+    "quant",
+    "backtesting",
+    "lookahead",
+    "leakage",
+    "e-values",
+    "linter",
+    "point-in-time",
+    "finance",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Office/Business :: Financial :: Investment",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
+
+[project.urls]
+Homepage = "https://github.com/wndi1130-dot/thermo-core"
+Repository = "https://github.com/wndi1130-dot/thermo-core"
+Issues = "https://github.com/wndi1130-dot/thermo-core/issues"
+Changelog = "https://github.com/wndi1130-dot/thermo-core/blob/master/CHANGELOG.md"
+
+[tool.maturin]
+bindings = "bin"
+manifest-path = "crates/thermo-referee/Cargo.toml"
+python-source = "python"
+python-packages = ["thermo_referee"]
+strip = true
