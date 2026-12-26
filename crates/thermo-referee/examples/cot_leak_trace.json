@@ -1,0 +1,28 @@
+{
+  "schema_version": "thermo-referee.plan.v1",
+  "plan_id": "cot_tuesday_event_friday_release_wednesday_leak",
+  "nodes": [
+    {
+      "id": "cftc_cot_20240305",
+      "kind": "raw_observation",
+      "event_time_utc": "2024-03-05T21:00:00Z",
+      "release_time_utc": "2024-03-08T20:30:00Z",
+      "receipt_time_utc": "2024-03-08T20:31:00Z",
+      "processing_latency_ms": 500,
+      "vintage_id": "cftc-2024-w10",
+      "parents": []
+    },
+    {
+      "id": "feat_cot_net_z",
+      "kind": "feature_transform",
+      "processing_latency_ms": 100,
+      "parents": ["cftc_cot_20240305"]
+    },
+    {
+      "id": "trade_wednesday_open",
+      "kind": "decision",
+      "parents": ["feat_cot_net_z"],
+      "decision_cutoff_utc": "2024-03-06T09:00:00Z"
+    }
+  ]
+}

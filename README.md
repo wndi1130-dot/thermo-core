@@ -1,62 +1,61 @@
-# THERMO-CORE (`thermo-custodian`)
+# THERMO-CORE (`thermo-referee` + `thermo-custodian`)
 
-**Fail-closed Rust preregistration and anti-lookahead custodian for quantitative research — paired with a complete `$18.28` cross-market falsification archive (`v6 → v9`).**
+**Proof-carrying Point-in-Time (PiT) DAG provenance verifier, anytime-valid E-Process RLVR gate, and fail-closed preregistration custodian in pure safe Rust — paired with a `$18.28` cross-market falsification archive (`v6 → v9`).**
 
-> **What this repository proves**: Across 4 research generations (`v6` US Equities, `v7` CME/OPRA Options, `v8/#4` CME Futures & Treasury Auctions, `v9` KRX Equities/ETFs + Crypto Perps + Prediction Markets), **100% of standalone alpha candidates were empirically falsified before risking live capital or touching sealed `2025–2026` holdouts** — while keeping total paid market-data spend to **`$18.28`**. `thermo-custodian` is the safe-Rust verification engine that separates **runtime/lookahead integrity failures** (`AbortedForensicHold`) from **clean economic rejections** (`Settled { verdict: Fail, retired: true }`).
-
----
-
-## Verified Engineering & Empirical Scorecard
-
-| Dimension | Verified Result |
-|---|---|
-| **Safety & Hygiene** | `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used)]`, **0** network crates, **0** lint suppressions |
-| **Test & CI Gates** | `cargo fmt --check` PASS · `cargo clippy --all-targets -- -D warnings` 0 warnings · `cargo doc -D warnings` 0 warnings · **`46 / 46` tests PASS** |
-| **Zero-Cost Reference Caller** | `cargo run --example b3_free_carry_ref_caller` — live `WindowsHostResourceProbe`, checked `i128` accumulator (`0` overflows), `2026` maturity CSV scan, clean `EconomicVerdict::Fail (CRO_CAPITAL_HURDLE)` |
-| **Cross-Market Falsification** | `v6–v8` (`$18.28` Databento) + `v9` KRX 7/7 + Crypto B1/B2/B3 + Prediction Markets K0/K1 (`$0.00`) — full ledger in [docs/FALSIFICATION_REPORT_V6_V9.md](docs/FALSIFICATION_REPORT_V6_V9.md) |
+> **Why this repository exists**: AI agents and quant researchers can now generate plausible backtests at near-zero cost, making **independent temporal-leakage and multiple-testing rejection** the real bottleneck. Across 4 research generations (`v6` US Equities, `v7` CME/OPRA Options, `v8/#4` CME Futures & Treasury Auctions, `v9` KRX Equities/ETFs + Crypto Perps + Prediction Markets), **100% of standalone alpha candidates were empirically falsified before risking live capital or touching sealed `2025–2026` holdouts** at **`$18.28`** total paid data spend.
 
 ---
 
-## Quick Start
+## Try It in 30 Seconds (`thermo-referee` CLI)
 
 ```bash
-cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo clippy --lib -- -D warnings
-cargo test -- --test-threads=4
-cargo run --example b3_free_carry_ref_caller
+# 1. Run 5 canonical adversarial PiT fixtures + Ramdas (2023) E-Process RLVR gate
+cargo run --release -p thermo-referee -- demo
+
+# 2. Catch a real CFTC COT Tuesday-event / Friday-release lookahead leak (exits 2 with exact witness path)
+cargo run --release -p thermo-referee -- check crates/thermo-referee/examples/cot_leak_trace.json --json
+
+# 3. Benchmark O(|V|+|E|) incremental DAG propagation vs optimized Rust per-cutoff ancestor rescan
+cargo run --release -p thermo-referee -- bench --days 1000 --features 20 --runs 11
 ```
+
+### Verified Engineering & Empirical Scorecard (`[V]`)
+
+| Component | Verified Result |
+|---|---|
+| **Safety & Hygiene** | `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used)]`, **0** network crates, **0** lint suppressions |
+| **Workspace Verification** | `cargo fmt --check` PASS · `cargo clippy --workspace --all-targets -- -D warnings` 0 warnings · `cargo doc -D warnings` 0 warnings · **`50 / 50` tests PASS** |
+| **`thermo-referee` CPU Benchmark** | `22,000` nodes / `59,980` edges / `1,000` decision cutoffs (11 runs median): **`19.94 ms`** incremental vs **`331.15 ms`** Rust ancestor rescan = **`16.61×` speedup** (`verdicts_match = true`) |
+| **Zero-Cost Custodian Caller** | `cargo run -p thermo-custodian --example b3_free_carry_ref_caller` — live `WindowsHostResourceProbe`, `0` `i128` overflows, `2026` futures maturity CSV scan, clean `EconomicVerdict::Fail (CRO_CAPITAL_HURDLE)` |
+| **Falsification Archive** | Complete `v6 → v9` cross-market ledger (`$18.28` paid spend, `M=44`, `0/10` standalone + `0/10` KRX Layer 2 defensive filters) in [docs/FALSIFICATION_REPORT_V6_V9.md](docs/FALSIFICATION_REPORT_V6_V9.md) |
 
 ---
 
-## Core Architecture (`crates/thermo-custodian`)
+## Two Crates, One Verification Stack
 
-1. **Single-Shot Preregistration & Hash-Chained Ledgers (`PreregCustodian`, `AttemptHistoryLedger`, `TrialsLedger`)**:
-   - Enforces `Sealed → CandidatesRegistered → SingleEvalArmed → SingleEvalReturnsTouched → Settled | AbortedForensicHold`.
-   - Exclusive OS file-lock fencing (`CustodianLockGuard`) prevents dual-handle races, snapshot rollbacks, and overlapping `DataDomainKey` reuse across programs.
-2. **Typed Binary & Structured CSV Date-Ceiling Enforcement (`DateScanPolicy`, `open_forward_returns_*`)**:
-   - `StrictRawBytes`: fail-closed UTF-8 byte scan blocking `2026+` dates, malformed/glued dates, and dateless files.
-   - `CsvObservationColumn`: validates observation dates `< 2026-01-01` & `<= scope_max_date_utc` while allowing valid `2026+` futures contract maturity columns (`expiry >= obs_date`).
-   - `open_forward_returns_binary<F>`: supports binary `.dbn`/`.dbn.zst`/`.f32` payloads via deterministic timestamp extraction *(trust boundary: caller-supplied decoder must cover every record in the payload)*.
-   - **Declared-vs-Actual Domain Check**: rejects any file whose observed `min_date..max_date` escapes the armed `DataDomainKey`.
-3. **Non-Clone Monotonic Runtime Probes (`ScopedPathAuditor`, `CheckedFixedPointAccumulator`, `RuntimeProbeHarness`)**:
-   - Deliberately `!Clone` with zero counter-reset APIs so path breaches, undated reads, and `i128` overflows are monotonically preserved into `MeasuredRuntimeProof`.
-   - Offline `SettledReceipt::verify_integrity()` re-verifies `opened_file_count > 0`, 64-hex token-auditor binding, and RFC3339 date ceilings.
-4. **Mandate-Separated Economic Kill-Switches (`EconomicThresholds`)**:
-   - `locked_v7_k2()` enforces alpha spanning (`min_spanning_t_stat: Some(2.0)`).
-   - `beta_trend_carry_charter()` sets `min_spanning_t_stat: None` so pure risk-premia beta mandates are not falsely retired on negative empirical spanning `t`.
+### 1. `crates/thermo-referee` — Standalone PiT Provenance & E-Process CLI
+- **Compositional DAG Availability Propagation**:
+  `a(v) = max(t_release(v), t_receipt(v), max_{u in parents(v)} a(u)) + latency(v)`
+  returning **`PASS`** (with deterministic SHA-256 certificate), **`LEAK`** (with exact shortest offending witness path across reads, lags, rolling windows, full-sample scalers, and vintage restatements), or **`UNKNOWN`** (missing release/vintage timestamps or opaque LLM pretraining cutoffs — never silently returning `PASS`).
+- **Anytime-Valid Sequential E-Process & RLVR Gate**:
+  Implements the exact **Ramdas–Grünwald–Vovk–Shafer (2023, *Statistical Science*)** 4-point grid mixture one-sided bounded supermartingale (`X_t = min(1, D_t / b)`, `Λ = {1/16, 1/4, 1/2, 1}`, Ville's inequality + family union bound `M / α`) alongside **Jensen–Kelly–Pedersen (2023, *JF*)** Empirical-Bayes Sharpe shrinkage, emitting binary RLVR reward `0` or `1`.
+
+### 2. `crates/thermo-custodian` — Fail-Closed Preregistration & Ledger Library
+- **Single-Shot Preregistration & Hash-Chained Ledgers**: `Sealed → CandidatesRegistered → SingleEvalArmed → SingleEvalReturnsTouched → Settled | AbortedForensicHold` with OS file-lock fencing and cross-program `DataDomainKey` overlap blocking.
+- **Typed Binary & Structured CSV Date Scanning**: Supports UTF-8 CSV/JSON (including `DateScanPolicy::CsvObservationColumn` for futures with `2026+` maturities), declared-vs-actual domain window enforcement, and binary payloads (`.dbn`, `.f32`) via `open_forward_returns_binary<F>` *(trust boundary: caller-supplied decoder must cover every record in the payload)*.
+- **Non-Clone Monotonic Runtime Probes**: `ScopedPathAuditor` and `CheckedFixedPointAccumulator` are `!Clone` with zero reset APIs.
+- **Mandate-Separated Economic Kill-Switches**: `locked_v7_k2()` (`min_spanning_t_stat: Some(2.0)`) vs. `beta_trend_carry_charter()` (`min_spanning_t_stat: None`).
 
 ---
 
 ## Repository Map
 
-- [crates/thermo-custodian/src/](crates/thermo-custodian/src/) — Core library (`canonical.rs`, `custodian.rs`, `history.rs`, `incident.rs`, `probes.rs`, `error.rs`)
-- [crates/thermo-custodian/tests/rank0_six_repairs_adversarial.rs](crates/thermo-custodian/tests/rank0_six_repairs_adversarial.rs) — 41 adversarial integration tests
-- [crates/thermo-custodian/examples/b3_free_carry_ref_caller.rs](crates/thermo-custodian/examples/b3_free_carry_ref_caller.rs) — `$0` free-data reference caller
-- [docs/FALSIFICATION_REPORT_V6_V9.md](docs/FALSIFICATION_REPORT_V6_V9.md) — Complete `v6 → v9` empirical falsification whitepaper
+- [crates/thermo-referee/](crates/thermo-referee/) — Standalone PiT DAG verifier, Ramdas E-Process CLI, 5 demo fixtures, CPU benchmark (`examples/cot_leak_trace.json`)
+- [crates/thermo-custodian/](crates/thermo-custodian/) — Core preregistration custodian, 41 adversarial tests, `$0` reference caller (`examples/b3_free_carry_ref_caller.rs`)
+- [docs/FALSIFICATION_REPORT_V6_V9.md](docs/FALSIFICATION_REPORT_V6_V9.md) — Complete `v6 → v9` cross-market empirical falsification whitepaper
 - [.github/workflows/ci.yml](.github/workflows/ci.yml) — Clean-checkout Windows CI acceptance workflow
 - [CHANGELOG.md](CHANGELOG.md) · [LICENSE](LICENSE) (MIT)
 
 ## Scope & Honest Limitations
-- `thermo-custodian` is an **in-process Rust research-governance library**, not a kernel sandbox or proven live alpha engine.
-- Clean-checkout CI acceptance is verified on Windows runners (`.github/workflows/ci.yml`); Linux/macOS host-resource probes are outside current scope (`WindowsHostResourceProbe`).
+- `thermo-referee` certifies temporal dependencies explicitly represented in the supplied execution DAG; opaque pretrained LLM weights without release/pretraining metadata resolve to `UNKNOWN`, not `PASS`.
+- `thermo-custodian` is an in-process Rust governance library, not an OS/kernel sandbox or proven live alpha engine; Windows CI acceptance is verified via `WindowsHostResourceProbe`.
