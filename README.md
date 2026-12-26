@@ -6,16 +6,18 @@
 
 ---
 
-## Try It in 30 Seconds (`thermo-referee` CLI)
+## Try It in 30 Seconds (`thermo-referee` CLI + Python Emitter)
 
 ```bash
 # 1. Run 5 canonical adversarial PiT fixtures + Ramdas (2023) E-Process RLVR gate
 cargo run --release -p thermo-referee -- demo
 
-# 2. Catch a real CFTC COT Tuesday-event / Friday-release lookahead leak (exits 2 with exact witness path)
-cargo run --release -p thermo-referee -- check crates/thermo-referee/examples/cot_leak_trace.json --json
+# 2. Pipe a zero-dependency Python CPI-revision backtest trace straight into the Rust CLI
+#    (--mode leaky exits 2 with critical-path witness; --mode pit exits 0 with SHA-256 cert)
+python crates/thermo-referee/examples/emit_macro_revision_trace.py --mode leaky | cargo run --release -p thermo-referee -- check - --json
+python crates/thermo-referee/examples/emit_macro_revision_trace.py --mode pit   | cargo run --release -p thermo-referee -- check - --json
 
-# 3. Benchmark O(|V|+|E|) incremental DAG propagation vs optimized Rust per-cutoff ancestor rescan
+# 3. Benchmark O(|V|+|E|) incremental DAG propagation vs exact per-cutoff Rust ancestor rescan (S3)
 cargo run --release -p thermo-referee -- bench --days 1000 --features 20 --runs 11
 ```
 
@@ -24,8 +26,8 @@ cargo run --release -p thermo-referee -- bench --days 1000 --features 20 --runs 
 | Component | Verified Result |
 |---|---|
 | **Safety & Hygiene** | `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used)]`, **0** network crates, **0** lint suppressions |
-| **Workspace Verification** | `cargo fmt --check` PASS · `cargo clippy --workspace --all-targets -- -D warnings` 0 warnings · `cargo doc -D warnings` 0 warnings · **`50 / 50` tests PASS** |
-| **`thermo-referee` CPU Benchmark** | `22,000` nodes / `59,980` edges / `1,000` decision cutoffs (11 runs median): **`19.94 ms`** incremental vs **`331.15 ms`** Rust ancestor rescan = **`16.61×` speedup** (`verdicts_match = true`) |
+| **Workspace Verification** | `cargo fmt --check` PASS · `cargo clippy --workspace --all-targets -- -D warnings` 0 warnings · `cargo doc -D warnings` 0 warnings · **`52 / 52` tests PASS** (incl. 100-DAG exhaustive-path differential oracle) |
+| **`thermo-referee` CPU Benchmark** | `22,000` nodes / `59,980` edges / `1,000` decisions (11 runs median, exact `S3` comparator): **`16.34 ms`** incremental vs **`663.32 ms`** per-cutoff Rust rescan = **`40.58×`** (`verdicts_match = true`) |
 | **Zero-Cost Custodian Caller** | `cargo run -p thermo-custodian --example b3_free_carry_ref_caller` — live `WindowsHostResourceProbe`, `0` `i128` overflows, `2026` futures maturity CSV scan, clean `EconomicVerdict::Fail (CRO_CAPITAL_HURDLE)` |
 | **Falsification Archive** | Complete `v6 → v9` cross-market ledger (`$18.28` paid spend, `M=44`, `0/10` standalone + `0/10` KRX Layer 2 defensive filters) in [docs/FALSIFICATION_REPORT_V6_V9.md](docs/FALSIFICATION_REPORT_V6_V9.md) |
 
@@ -36,9 +38,10 @@ cargo run --release -p thermo-referee -- bench --days 1000 --features 20 --runs 
 ### 1. `crates/thermo-referee` — Standalone PiT Provenance & E-Process CLI
 - **Compositional DAG Availability Propagation**:
   `a(v) = max(t_release(v), t_receipt(v), max_{u in parents(v)} a(u)) + latency(v)`
-  returning **`PASS`** (with deterministic SHA-256 certificate), **`LEAK`** (with exact shortest offending witness path across reads, lags, rolling windows, full-sample scalers, and vintage restatements), or **`UNKNOWN`** (missing release/vintage timestamps or opaque LLM pretraining cutoffs — never silently returning `PASS`).
+  returning **`PASS`** (with deterministic SHA-256 certificate), **`LEAK`** (with a **maximum-availability critical-path witness** across reads, lags, rolling windows, full-sample scalers, and vintage restatements), or **`UNKNOWN`** (missing release/vintage timestamps or opaque LLM pretraining cutoffs — never silently returning `PASS`).
 - **Anytime-Valid Sequential E-Process & RLVR Gate**:
-  Implements the exact **Ramdas–Grünwald–Vovk–Shafer (2023, *Statistical Science*)** 4-point grid mixture one-sided bounded supermartingale (`X_t = min(1, D_t / b)`, `Λ = {1/16, 1/4, 1/2, 1}`, Ville's inequality + family union bound `M / α`) alongside **Jensen–Kelly–Pedersen (2023, *JF*)** Empirical-Bayes Sharpe shrinkage, emitting binary RLVR reward `0` or `1`.
+  Implements the **Ramdas–Grünwald–Vovk–Shafer (2023, *Statistical Science*)** 4-point grid mixture one-sided bounded supermartingale (`X_t = min(1, D_t / b)`, `Λ = {1/16, 1/4, 1/2, 1}`, Ville's inequality + family union bound `M / α`) alongside **Jensen–Kelly–Pedersen (2023, *JF*)** Empirical-Bayes Sharpe shrinkage, emitting binary RLVR reward `0` or `1`.
+  *Statistical preconditions*: Anytime-valid Type-I error control (`P_0(sup_t E_t >= M/α) <= α`) holds under the conditional null `E[D_t | F_{t-1}] <= 0` and an **ex-ante** lower bound `D_t >= -b` almost surely (never tuned post hoc on the sample; any observation with `D_t < -b` or non-finite fails closed).
 
 ### 2. `crates/thermo-custodian` — Fail-Closed Preregistration & Ledger Library
 - **Single-Shot Preregistration & Hash-Chained Ledgers**: `Sealed → CandidatesRegistered → SingleEvalArmed → SingleEvalReturnsTouched → Settled | AbortedForensicHold` with OS file-lock fencing and cross-program `DataDomainKey` overlap blocking.

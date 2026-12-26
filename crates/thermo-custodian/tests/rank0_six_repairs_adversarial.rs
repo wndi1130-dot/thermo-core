@@ -26,8 +26,17 @@ use thermo_custodian::{
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-const SCRATCH_ROOT: &str = r"D:\thermo_core_data\rank0_test_scratch";
-const WORKSPACE_ROOT: &str = r"C:\dev\thermo-core";
+fn scratch_root() -> PathBuf {
+    std::env::temp_dir().join("thermo_core_rank0_test_scratch")
+}
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 static LIVE_OS_CHILD_LOCK: Mutex<()> = Mutex::new(());
@@ -40,7 +49,7 @@ impl TempTestDir {
     fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir_name = format!("case_{}_{}_{}", std::process::id(), seq, label);
-        let path = PathBuf::from(SCRATCH_ROOT).join(dir_name);
+        let path = scratch_root().join(dir_name);
         if path.exists() {
             fs::remove_dir_all(&path)?;
         }
@@ -189,7 +198,7 @@ fn make_config(
         program_id,
         panel_id,
         ledger_dir,
-        PathBuf::from(WORKSPACE_ROOT),
+        workspace_root(),
         inspector.self_identity().clone(),
     )
     .with_attempt_history_path(history_path)
@@ -239,7 +248,7 @@ fn default_attempt_history_constant_and_config_default() -> TestResult {
         "THERMO_V7",
         "K2_PANEL",
         temp.path().join("ledger"),
-        PathBuf::from(WORKSPACE_ROOT),
+        workspace_root(),
         inspector.self_identity().clone(),
     );
     assert_eq!(
@@ -1131,10 +1140,7 @@ fn repair4_and_repair5_oom_pre_custodian_abort_archives_manifest_without_opening
     let (actual_exe_sha, _) = sha256_file(&std::env::current_exe()?)?;
     assert_eq!(manifest.current_exe_sha256, actual_exe_sha);
     assert_eq!(manifest.git_head.len(), 40);
-    assert_eq!(
-        manifest.git_head,
-        resolve_git_head(Path::new(WORKSPACE_ROOT))
-    );
+    assert_eq!(manifest.git_head, resolve_git_head(&workspace_root()));
     assert!(
         manifest
             .source_files
@@ -1670,8 +1676,7 @@ fn repair5_forensic_incident_manifest_verifies_exe_git_head_sources_ledgers_and_
         .iter()
         .find(|f| f.relative_or_label == "crates/thermo-custodian/src/lib.rs")
         .ok_or("missing crates/thermo-custodian/src/lib.rs in incident manifest")?;
-    let (actual_lib_sha, _) =
-        sha256_file(&PathBuf::from(WORKSPACE_ROOT).join(&lib_entry.relative_or_label))?;
+    let (actual_lib_sha, _) = sha256_file(&workspace_root().join(&lib_entry.relative_or_label))?;
     assert_eq!(lib_entry.sha256, actual_lib_sha);
 
     // Verify all 4 ledger/anchor files were hashed inside the incident manifest.

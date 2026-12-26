@@ -66,10 +66,19 @@ fn mean_std(xs: &[f64]) -> (f64, f64) {
     (mean, var.sqrt())
 }
 
-/// Exact Ramdas–Grünwald–Vovk–Shafer (2023, Statistical Science) 4-point grid mixture one-sided
+/// Ramdas–Grünwald–Vovk–Shafer (2023, *Statistical Science*) 4-point grid mixture one-sided
 /// bounded supermartingale E-Process:
 /// `X_t = min(1.0, D_t / b)`, `E_t = (1/4) * sum_{lam in {1/16,1/4,1/2,1}} prod_{s=1..t} (1 + lam * X_s)`.
-/// Threshold via Ville's inequality + union bound over `M` equally weighted claims: `M / alpha`.
+///
+/// **Preconditions for anytime-valid Type-I error control (`P_0(sup_t E_t >= M/alpha) <= alpha`):**
+/// 1. Conditional null: `E[D_t | F_{t-1}] <= 0` for all `t >= 1`.
+/// 2. Ex-ante lower bound: `D_t >= -b` almost surely (`b` must be fixed before observing `D_t`,
+///    never tuned post hoc on the sample). Because `X_t = min(1, D_t / b) <= D_t / b`,
+///    `E[X_t | F_{t-1}] <= 0` and `1 + lam * X_t >= 0` hold under the null.
+/// 3. Fail-closed violation handling: any non-finite observation or observation with `D_t < -b`
+///    increments `bound_violations` and forces `evidence_pass = false`.
+/// 4. Multiplicity control: Ville's inequality + union bound over `M` equally weighted claims
+///    (`family_threshold = M / alpha`).
 pub fn evaluate_ramdas_eprocess(d_series: &[f64], spec: &EProcessSpec) -> EProcessEvaluation {
     let n = d_series.len();
     let b = spec.downside_bound_b.max(1e-6);

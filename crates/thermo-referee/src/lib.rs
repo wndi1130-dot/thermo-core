@@ -9,11 +9,12 @@
 //!
 //! - [`provenance`]: Compositional DAG temporal-provenance propagation
 //!   `a(v) = max(t_release(v), t_receipt(v), max_{u in parents(v)} a(u)) + latency(v)`
-//!   returning `Pass`, `Leak` (with exact shortest offending witness path), or `Unknown`
+//!   returning `Pass`, `Leak` (with a maximum-availability critical-path witness), or `Unknown`
 //!   (missing release/vintage/pretraining provenance).
-//! - [`eprocess`]: Exact Ramdas–Grünwald–Vovk–Shafer (2023) 4-point grid mixture one-sided
-//!   bounded supermartingale E-Process + Jensen–Kelly–Pedersen (2023) Empirical-Bayes shrinkage
-//!   + combined binary RLVR reward gate `G_{j,t+1}`.
+//! - [`eprocess`]: Ramdas–Grünwald–Vovk–Shafer (2023) 4-point grid mixture one-sided
+//!   bounded supermartingale E-Process (valid under conditional null `E[D_t | F_{t-1}] <= 0`
+//!   and ex-ante known downside bound `D_t >= -b` a.s.) + Jensen–Kelly–Pedersen (2023)
+//!   Empirical-Bayes shrinkage + combined binary RLVR reward gate `G_{j,t+1}`.
 
 pub mod eprocess;
 pub mod provenance;

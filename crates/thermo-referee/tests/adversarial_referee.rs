@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
-use chrono::{TimeZone, Utc};
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use thermo_referee::{
     EProcessSpec, NodeKind, PlanGraph, PlanNode, RefereeError, RefereeVerdict,
     benchmark_incremental_vs_rescan, build_demo_fixtures, evaluate_ramdas_eprocess,
-    evaluate_rlvr_gate, verify_plan_graph,
+    evaluate_rlvr_gate, verify_plan_graph, verify_plan_graph_rescan_comparator,
 };
 
 #[test]
@@ -145,4 +145,260 @@ fn eprocess_and_rlvr_gate_enforce_ville_and_downside_bound() {
 fn benchmark_verdicts_match_and_incremental_outperforms_rescan() {
     let rep = benchmark_incremental_vs_rescan(120, 10, 3);
     assert!(matches!(rep, Ok(r) if r.verdicts_match && r.speedup_x > 1.0));
+}
+
+#[test]
+fn diamond_dag_asymmetric_latency_matches_under_both_edge_orders() {
+    let base = Utc
+        .with_ymd_and_hms(2024, 6, 1, 12, 0, 0)
+        .single()
+        .unwrap_or_else(Utc::now);
+    // Shared ancestor u available at base + 100ms; decision cutoff at base + 105ms.
+    // Branch A adds 1ms (101ms -> PASS); Branch B adds 10ms (110ms -> LEAK by +5ms).
+    for parents_order in [vec!["branch_a", "branch_b"], vec!["branch_b", "branch_a"]] {
+        let plan = PlanGraph {
+            schema_version: "thermo-referee.plan.v1".to_owned(),
+            plan_id: format!("diamond_{}", parents_order.join("_")),
+            nodes: vec![
+                PlanNode {
+                    id: "u_src".to_owned(),
+                    kind: NodeKind::RawObservation,
+                    event_time_utc: Some(base),
+                    release_time_utc: Some(base + Duration::milliseconds(100)),
+                    receipt_time_utc: Some(base + Duration::milliseconds(100)),
+                    processing_latency_ms: 0,
+                    vintage_id: Some("v0".to_owned()),
+                    content_sha256: None,
+                    parents: Vec::new(),
+                    decision_cutoff_utc: None,
+                    opaque_pretraining_cutoff_utc: None,
+                },
+                PlanNode {
+                    id: "branch_a".to_owned(),
+                    kind: NodeKind::FeatureTransform,
+                    event_time_utc: None,
+                    release_time_utc: None,
+                    receipt_time_utc: None,
+                    processing_latency_ms: 1,
+                    vintage_id: None,
+                    content_sha256: None,
+                    parents: vec!["u_src".to_owned()],
+                    decision_cutoff_utc: None,
+                    opaque_pretraining_cutoff_utc: None,
+                },
+                PlanNode {
+                    id: "branch_b".to_owned(),
+                    kind: NodeKind::FeatureTransform,
+                    event_time_utc: None,
+                    release_time_utc: None,
+                    receipt_time_utc: None,
+                    processing_latency_ms: 10,
+                    vintage_id: None,
+                    content_sha256: None,
+                    parents: vec!["u_src".to_owned()],
+                    decision_cutoff_utc: None,
+                    opaque_pretraining_cutoff_utc: None,
+                },
+                PlanNode {
+                    id: "decision_d".to_owned(),
+                    kind: NodeKind::Decision,
+                    event_time_utc: None,
+                    release_time_utc: None,
+                    receipt_time_utc: None,
+                    processing_latency_ms: 0,
+                    vintage_id: None,
+                    content_sha256: None,
+                    parents: parents_order.into_iter().map(str::to_owned).collect(),
+                    decision_cutoff_utc: Some(base + Duration::milliseconds(105)),
+                    opaque_pretraining_cutoff_utc: None,
+                },
+            ],
+        };
+
+        let v_inc = verify_plan_graph(&plan);
+        let v_cmp = verify_plan_graph_rescan_comparator(&plan);
+        assert!(matches!(
+            v_inc,
+            Ok(RefereeVerdict::Leak { excess_ms: 5, .. })
+        ));
+        assert_eq!(v_inc.ok(), v_cmp.ok());
+    }
+}
+
+fn exhaustive_path_max_avail(
+    idx: usize,
+    nodes: &[PlanNode],
+    parents_idx: &[Vec<usize>],
+) -> DateTime<Utc> {
+    let mut best: Option<DateTime<Utc>> = None;
+    for ts in [
+        nodes[idx].release_time_utc,
+        nodes[idx].receipt_time_utc,
+        nodes[idx].opaque_pretraining_cutoff_utc,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if best.is_none_or(|b| ts > b) {
+            best = Some(ts);
+        }
+    }
+    for &p in &parents_idx[idx] {
+        let pa = exhaustive_path_max_avail(p, nodes, parents_idx);
+        if best.is_none_or(|b| pa > b) {
+            best = Some(pa);
+        }
+    }
+    let base = best.unwrap_or_else(Utc::now);
+    base + Duration::milliseconds(nodes[idx].processing_latency_ms)
+}
+
+#[test]
+fn randomized_differential_test_incremental_vs_rescan_vs_exhaustive_paths() {
+    let base = Utc
+        .with_ymd_and_hms(2024, 1, 1, 0, 0, 0)
+        .single()
+        .unwrap_or_else(Utc::now);
+    let mut seed: u64 = 0x5EED_CAFE_BABE_1234;
+    let mut next_u64 = || -> u64 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    for trial in 0..100usize {
+        let n_sources = 2usize;
+        let n_mid = 6usize;
+        let n_dec = 2usize;
+        let total = n_sources + n_mid + n_dec;
+        let mut nodes = Vec::with_capacity(total);
+        let mut parents_idx: Vec<Vec<usize>> = vec![Vec::new(); total];
+
+        for s in 0..n_sources {
+            let rel_ms = (next_u64() % 200) as i64;
+            let lat_ms = (next_u64() % 15) as i64;
+            nodes.push(PlanNode {
+                id: format!("s{s}"),
+                kind: NodeKind::RawObservation,
+                event_time_utc: Some(base),
+                release_time_utc: Some(base + Duration::milliseconds(rel_ms)),
+                receipt_time_utc: Some(base + Duration::milliseconds(rel_ms)),
+                processing_latency_ms: lat_ms,
+                vintage_id: Some(format!("v{s}")),
+                content_sha256: None,
+                parents: Vec::new(),
+                decision_cutoff_utc: None,
+                opaque_pretraining_cutoff_utc: None,
+            });
+        }
+
+        for m in 0..n_mid {
+            let cur_idx = n_sources + m;
+            let mut ps = Vec::new();
+            for cand in 0..cur_idx {
+                if (next_u64() % 100) < 55 {
+                    ps.push(cand);
+                }
+            }
+            if ps.is_empty() {
+                ps.push((next_u64() as usize) % cur_idx);
+            }
+            let lat_ms = (next_u64() % 25) as i64;
+            let parent_names: Vec<String> = ps.iter().map(|&p| nodes[p].id.clone()).collect();
+            parents_idx[cur_idx] = ps;
+            nodes.push(PlanNode {
+                id: format!("m{m}"),
+                kind: NodeKind::FeatureTransform,
+                event_time_utc: None,
+                release_time_utc: None,
+                receipt_time_utc: None,
+                processing_latency_ms: lat_ms,
+                vintage_id: None,
+                content_sha256: None,
+                parents: parent_names,
+                decision_cutoff_utc: None,
+                opaque_pretraining_cutoff_utc: None,
+            });
+        }
+
+        for d in 0..n_dec {
+            let cur_idx = n_sources + n_mid + d;
+            let mut ps = Vec::new();
+            for cand in 0..(n_sources + n_mid) {
+                if (next_u64() % 100) < 40 {
+                    ps.push(cand);
+                }
+            }
+            if ps.is_empty() {
+                ps.push(n_sources + n_mid - 1);
+            }
+            let cutoff_ms = 120 + (next_u64() % 220) as i64;
+            let parent_names: Vec<String> = ps.iter().map(|&p| nodes[p].id.clone()).collect();
+            parents_idx[cur_idx] = ps;
+            nodes.push(PlanNode {
+                id: format!("d{d}"),
+                kind: NodeKind::Decision,
+                event_time_utc: None,
+                release_time_utc: None,
+                receipt_time_utc: None,
+                processing_latency_ms: (next_u64() % 5) as i64,
+                vintage_id: None,
+                content_sha256: None,
+                parents: parent_names,
+                decision_cutoff_utc: Some(base + Duration::milliseconds(cutoff_ms)),
+                opaque_pretraining_cutoff_utc: None,
+            });
+        }
+
+        let plan = PlanGraph {
+            schema_version: "thermo-referee.plan.v1".to_owned(),
+            plan_id: format!("diff_trial_{trial}"),
+            nodes,
+        };
+
+        let v_inc = verify_plan_graph(&plan).ok();
+        let v_cmp = verify_plan_graph_rescan_comparator(&plan).ok();
+        assert_eq!(v_inc, v_cmp, "trial {trial}: incremental != comparator");
+
+        // Compare against independent exhaustive path enumeration oracle
+        let mut oracle_leak: Option<(String, DateTime<Utc>, i64)> = None;
+        let mut oracle_min_slack = i64::MAX;
+        for d in 0..n_dec {
+            let idx = n_sources + n_mid + d;
+            let avail = exhaustive_path_max_avail(idx, &plan.nodes, &parents_idx);
+            let cutoff = plan.nodes[idx].decision_cutoff_utc.unwrap_or(base);
+            if avail > cutoff {
+                oracle_leak = Some((
+                    plan.nodes[idx].id.clone(),
+                    avail,
+                    (avail - cutoff).num_milliseconds(),
+                ));
+                break;
+            }
+            oracle_min_slack = oracle_min_slack.min((cutoff - avail).num_milliseconds());
+        }
+
+        match (v_inc, oracle_leak) {
+            (
+                Some(RefereeVerdict::Leak {
+                    offending_decision,
+                    observed_available_utc,
+                    excess_ms,
+                    ..
+                }),
+                Some((o_dec, o_avail, o_exc)),
+            ) => {
+                assert_eq!(offending_decision, o_dec);
+                assert_eq!(observed_available_utc, o_avail);
+                assert_eq!(excess_ms, o_exc);
+            }
+            (Some(RefereeVerdict::Pass { min_slack_ms, .. }), None) => {
+                assert_eq!(min_slack_ms, oracle_min_slack);
+            }
+            (got, exp) => {
+                panic!("trial {trial}: oracle mismatch got={got:?}, exp={exp:?}");
+            }
+        }
+    }
 }

@@ -483,16 +483,33 @@ pub fn verify_plan_graph(plan: &PlanGraph) -> Result<RefereeVerdict, RefereeErro
     })
 }
 
-/// Optimized Rust conventional comparator (`S_3`): independently re-scans the reachable ancestor
-/// subgraph for each Decision cutoff without cross-decision memoization.
+/// Optimized Rust conventional comparator (`S_3`): independently re-scans and evaluates
+/// the reachable ancestor cone for each Decision cutoff from scratch (per-decision post-order
+/// memoization with zero cross-decision reuse).
+///
+/// Shares identical graph parsing, validation, node evaluation (`evaluate_single_node`),
+/// diamond-DAG maximum-availability semantics, and `LEAK > UNKNOWN > PASS` priority with
+/// [`verify_plan_graph`], ensuring exact algorithmic equivalence on arbitrary DAGs.
 pub fn verify_plan_graph_rescan_comparator(
     plan: &PlanGraph,
 ) -> Result<RefereeVerdict, RefereeError> {
     let n = plan.nodes.len();
+    if n == 0 {
+        return Err(RefereeError::InvalidGraph(
+            "plan graph contains zero nodes".to_owned(),
+        ));
+    }
+
     let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(n);
     for (i, node) in plan.nodes.iter().enumerate() {
-        id_to_idx.insert(node.id.as_str(), i);
+        if id_to_idx.insert(node.id.as_str(), i).is_some() {
+            return Err(RefereeError::InvalidGraph(format!(
+                "duplicate node id '{}'",
+                node.id
+            )));
+        }
     }
+
     let mut parents_idx: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (i, node) in plan.nodes.iter().enumerate() {
         for p_id in &node.parents {
@@ -508,9 +525,14 @@ pub fn verify_plan_graph_rescan_comparator(
 
     let mut checked_decisions = 0usize;
     let mut min_slack_ms = i64::MAX;
-    let mut stack = Vec::new();
-    let mut visited = vec![0u32; n];
-    let mut visit_epoch = 0u32;
+    let mut first_unknown: Option<RefereeVerdict> = None;
+
+    // Reusable buffers cleared logically per decision via monotonic epoch counters.
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    let mut eval_epoch = vec![0u32; n];
+    let mut visiting_epoch = vec![0u32; n];
+    let mut states: Vec<Option<NodeAvail>> = vec![None; n];
+    let mut epoch = 0u32;
 
     for (d_idx, node) in plan.nodes.iter().enumerate() {
         if node.kind != NodeKind::Decision {
@@ -518,62 +540,102 @@ pub fn verify_plan_graph_rescan_comparator(
         }
         let Some(cutoff) = node.decision_cutoff_utc else {
             return Err(RefereeError::InvalidGraph(format!(
-                "decision '{}' missing cutoff",
+                "decision node '{}' missing decision_cutoff_utc",
                 node.id
             )));
         };
         checked_decisions = checked_decisions.saturating_add(1);
-        visit_epoch = visit_epoch.wrapping_add(1);
+        epoch = epoch.wrapping_add(1);
+        if epoch == 0 {
+            eval_epoch.fill(0);
+            visiting_epoch.fill(0);
+            epoch = 1;
+        }
         stack.clear();
-        stack.push((d_idx, 0i64));
-        let mut worst_avail: Option<DateTime<Utc>> = None;
+        stack.push((d_idx, false));
 
-        while let Some((u, acc_lat)) = stack.pop() {
-            if visited[u] == visit_epoch {
-                continue;
-            }
-            visited[u] = visit_epoch;
-            let un = &plan.nodes[u];
-            let next_lat = acc_lat.saturating_add(un.processing_latency_ms);
-            for ts in [
-                un.release_time_utc,
-                un.receipt_time_utc,
-                un.opaque_pretraining_cutoff_utc,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let eff = ts + Duration::milliseconds(next_lat);
-                if worst_avail.is_none_or(|b| eff > b) {
-                    worst_avail = Some(eff);
+        while let Some((u, expanded)) = stack.pop() {
+            if expanded {
+                visiting_epoch[u] = 0;
+                if eval_epoch[u] == epoch {
+                    continue;
+                }
+                let st = evaluate_single_node(u, &plan.nodes[u], &parents_idx[u], &states)?;
+                states[u] = Some(st);
+                eval_epoch[u] = epoch;
+            } else {
+                if eval_epoch[u] == epoch {
+                    continue;
+                }
+                if visiting_epoch[u] == epoch {
+                    return Err(RefereeError::CycleDetected { remaining: 1 });
+                }
+                visiting_epoch[u] = epoch;
+                stack.push((u, true));
+                for &p in parents_idx[u].iter().rev() {
+                    if eval_epoch[p] != epoch {
+                        if visiting_epoch[p] == epoch {
+                            return Err(RefereeError::CycleDetected { remaining: 1 });
+                        }
+                        stack.push((p, false));
+                    }
                 }
             }
-            for &p in &parents_idx[u] {
-                stack.push((p, next_lat));
-            }
         }
 
-        let Some(avail) = worst_avail else {
-            return Ok(RefereeVerdict::Unknown {
-                offending_node: node.id.clone(),
-                witness_path: Vec::new(),
-                reason: "no availability timestamp in ancestor cone".to_owned(),
-            });
-        };
-        if avail > cutoff {
-            return Ok(RefereeVerdict::Leak {
-                offending_decision: node.id.clone(),
-                cutoff_utc: cutoff,
-                observed_available_utc: avail,
-                excess_ms: (avail - cutoff).num_milliseconds(),
-                witness_path: Vec::new(),
-                reason: "comparator detected ancestor leak".to_owned(),
-            });
+        match &states[d_idx] {
+            Some(NodeAvail::Known { avail, .. }) => {
+                if *avail > cutoff {
+                    let excess_ms = (*avail - cutoff).num_milliseconds();
+                    let witness_path = build_witness_known(d_idx, &plan.nodes, &states);
+                    return Ok(RefereeVerdict::Leak {
+                        offending_decision: node.id.clone(),
+                        cutoff_utc: cutoff,
+                        observed_available_utc: *avail,
+                        excess_ms,
+                        witness_path,
+                        reason: format!(
+                            "decision '{}' cutoff {} precedes dependency availability {} by +{} ms",
+                            node.id,
+                            cutoff.to_rfc3339(),
+                            avail.to_rfc3339(),
+                            excess_ms
+                        ),
+                    });
+                }
+                let slack = (cutoff - *avail).num_milliseconds();
+                if slack < min_slack_ms {
+                    min_slack_ms = slack;
+                }
+            }
+            Some(NodeAvail::Unknown {
+                root_node, reason, ..
+            }) => {
+                if first_unknown.is_none() {
+                    first_unknown = Some(RefereeVerdict::Unknown {
+                        offending_node: plan.nodes[*root_node].id.clone(),
+                        witness_path: build_witness_unknown(d_idx, &plan.nodes, &states),
+                        reason: reason.clone(),
+                    });
+                }
+            }
+            None => {
+                return Err(RefereeError::InvalidGraph(format!(
+                    "internal error: decision '{}' unvisited in comparator",
+                    node.id
+                )));
+            }
         }
-        let slack = (cutoff - avail).num_milliseconds();
-        if slack < min_slack_ms {
-            min_slack_ms = slack;
-        }
+    }
+
+    if checked_decisions == 0 {
+        return Err(RefereeError::InvalidGraph(
+            "plan graph contains zero Decision nodes to certify".to_owned(),
+        ));
+    }
+
+    if let Some(unk) = first_unknown {
+        return Ok(unk);
     }
 
     Ok(RefereeVerdict::Pass {

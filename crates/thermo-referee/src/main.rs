@@ -3,6 +3,7 @@
 
 use std::env;
 use std::fs;
+use std::io::{self, Read};
 use std::process::ExitCode;
 use thermo_referee::{
     EProcessSpec, PlanGraph, RefereeVerdict, benchmark_incremental_vs_rescan, build_demo_fixtures,
@@ -14,7 +15,7 @@ fn print_usage() {
         "thermo-referee — Deterministic Point-in-Time (PiT) DAG Provenance & Anytime-Valid E-Process CLI\n\
          Usage:\n\
            thermo-referee demo\n\
-           thermo-referee check <plan.json> [--json]\n\
+           thermo-referee check <plan.json | -> [--json]\n\
            thermo-referee gate <returns.csv> [--downside-bound 0.02] [--family-size 1] [--hurdle-annual 0.0]\n\
            thermo-referee bench [--days 500] [--features 20] [--runs 11]"
     );
@@ -104,11 +105,22 @@ fn cmd_check(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     };
     let as_json = args.iter().any(|a| a == "--json");
-    let raw = match fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error reading '{path}': {e}");
-            return ExitCode::from(1);
+    let raw = if path == "-" {
+        let mut buf = String::new();
+        match io::stdin().read_to_string(&mut buf) {
+            Ok(_) => buf,
+            Err(e) => {
+                eprintln!("error reading stdin: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error reading '{path}': {e}");
+                return ExitCode::from(1);
+            }
         }
     };
     let plan: PlanGraph = match serde_json::from_str(&raw) {
@@ -174,11 +186,22 @@ fn cmd_gate(args: &[String]) -> ExitCode {
         }
         i += 2;
     }
-    let raw = match fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error reading '{path}': {e}");
-            return ExitCode::from(1);
+    let raw = if path == "-" {
+        let mut buf = String::new();
+        match io::stdin().read_to_string(&mut buf) {
+            Ok(_) => buf,
+            Err(e) => {
+                eprintln!("error reading stdin: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error reading '{path}': {e}");
+                return ExitCode::from(1);
+            }
         }
     };
     let mut ds = Vec::new();

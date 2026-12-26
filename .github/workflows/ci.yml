@@ -23,7 +23,7 @@ jobs:
         run: cargo clippy -p thermo-custodian --lib -- -D warnings
       - name: Docs check
         run: cargo doc --workspace --lib --no-deps
-      - name: Workspace unit & adversarial test suite (50 tests)
+      - name: Workspace unit & adversarial test suite (52 tests)
         run: cargo test --workspace -- --test-threads=4
       - name: Custodian zero-cost reference caller acceptance check
         shell: pwsh
@@ -33,7 +33,7 @@ jobs:
           if ($out -notmatch 'Economic Verdict\s*:\s*Fail' -or $out -notmatch 'CRO_CAPITAL_HURDLE') {
             throw "Reference caller did not emit expected EconomicVerdict::Fail (CRO_CAPITAL_HURDLE)"
           }
-      - name: Referee CLI demo, COT leak detection (exit 2) & benchmark acceptance check
+      - name: Referee CLI demo, Python emitter stdin pipe, COT leak check & benchmark
         shell: pwsh
         run: |
           cargo run --release -p thermo-referee -- demo
@@ -43,6 +43,16 @@ jobs:
           Write-Host $leakOut
           if ($leakCode -ne 2 -or $leakOut -notmatch '"verdict":\s*"LEAK"') {
             throw "Expected exit code 2 and LEAK verdict on cot_leak_trace.json, got exit=$leakCode"
+          }
+          $pyLeak = python crates/thermo-referee/examples/emit_macro_revision_trace.py --mode leaky | cargo run --release -p thermo-referee -- check - --json | Out-String
+          $pyLeakCode = $LASTEXITCODE
+          if ($pyLeakCode -ne 2 -or $pyLeak -notmatch '"verdict":\s*"LEAK"') {
+            throw "Expected Python leaky macro emitter to exit 2 with LEAK, got exit=$pyLeakCode"
+          }
+          $pyPit = python crates/thermo-referee/examples/emit_macro_revision_trace.py --mode pit | cargo run --release -p thermo-referee -- check - --json | Out-String
+          $pyPitCode = $LASTEXITCODE
+          if ($pyPitCode -ne 0 -or $pyPit -notmatch '"verdict":\s*"PASS"') {
+            throw "Expected Python PiT macro emitter to exit 0 with PASS, got exit=$pyPitCode"
           }
           cargo run --release -p thermo-referee -- bench --days 200 --features 10 --runs 5
           if ($LASTEXITCODE -ne 0) { throw "thermo-referee bench failed" }
