@@ -319,3 +319,32 @@ fn hundred_file_in_memory_corpus_achieves_100pct_precision_and_recall() {
     assert_eq!(tp, 50);
     assert_eq!(fp, 0);
 }
+
+#[test]
+fn real_world_field_audit_fp_regressions_stay_clean() {
+    let field_fp_patterns = r#"
+# 1. PyTorch PPO RL minibatch advantage normalization (FinRL)
+advantages = (advantages - advantages.mean()) / (advantages.std(dim=0) + 1e-5)
+
+# 2. Explicit fixed bins in post-backtest pd.cut (vectorbt)
+classes = pd.cut(holding_returns, bins=fixed_bins, right=True)
+
+# 3. Transposed rolling cross-sectional rank (quantstats)
+rank = multi_shift(prices, window).T.rank(pct=True).T
+
+# 4. Library function signature default fees=0.0 (vectorbt)
+def from_signals(close, entries, exits, fees=0.0, slippage=0.0):
+    return None
+
+# 5. Config/dict containing mean/std lambdas (vectorbt)
+_metrics = Config(
+    mean_ret=dict(calc_func=lambda x: (x - 1).mean()),
+    std_ret=dict(calc_func=lambda x: x.std() / 100),
+)
+"#;
+    let findings = scan_python_source("field_fp_clean.py", field_fp_patterns, None);
+    assert!(
+        findings.is_empty(),
+        "real-world field FP patterns must remain clean: {findings:#?}"
+    );
+}

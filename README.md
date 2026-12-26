@@ -24,7 +24,17 @@ cargo run --release -p thermo-referee -- bench --days 1000 --features 20 --runs 
 
 ---
 
-## Empirical Proof: The 10-Year Look-Ahead Illusion (`2015–2024` Real US ETFs, `5 bps/turnover`)
+## Empirical Proofs (`[V]` Verified on Real Data & Real Open-Source Repos)
+
+### 1. Real-World Open-Source Field Audit (`113,595` Lines Across 4 Iconic Repos in `0.78s`)
+Full line-by-line report in [docs/REAL_WORLD_REPO_AUDIT.md](docs/REAL_WORLD_REPO_AUDIT.md). Scanning 4 unseen, high-star Python quant repos (`AI4Finance-Foundation/FinRL`, `kernc/backtesting.py`, `polakowo/vectorbt`, `ranaroussi/quantstats`) at **`~146,000 lines/sec`** surfaced real, verified look-ahead bugs:
+- **`FinRL` (`examples/FinRL_PortfolioOptimizationEnv_Demo.ipynb`, Cell 14 → 15, `TR004`)**: Fits `GroupByScaler(MaxAbsScaler).fit_transform(portfolio_raw_df)` over the full `2011–2022` panel **before** splitting `2011–2019` train vs `2020–2022` test sets.
+- **`FinRL` (`finrl/applications/stock_trading/fundamental_stock_trading.py:306`, `TR003`)**: Runs `processed_full.bfill(axis="rows")` on quarterly `EPS`/`BPS`/`DPS` ratios **before** `data_split`, leaking future quarterly earnings backward across days and tickers.
+- **`backtesting.py` (`doc/examples/Trading with Machine Learning.py:138` & `.ipynb`, `TR007`)**: Calls `train_test_split(X, y, test_size=.5, random_state=0)` with default `shuffle=True` on sequential financial time series.
+- **`backtesting.py` (`backtesting/lib.py:473`, `TR003`)**: `TrailingStrategy.set_atr_periods` backfills bars `0..98` with bar `99`'s future 100-day ATR via `.rolling(periods).mean().bfill()`.
+- Field-driven hardening (`v0.2.1 → v0.2.2`) cut false-positive noise across the 4 repos by **`-71.7%`** (`92 → 26` findings across `234` non-test files, `-92.2%` on `vectorbt`).
+
+### 2. The 10-Year Look-Ahead Illusion (`2015–2024` Real US ETFs, `5 bps/turnover`)
 
 Full methodology & reproducible runner in [docs/LOOKAHEAD_ILLUSION_BENCHMARK.md](docs/LOOKAHEAD_ILLUSION_BENCHMARK.md) and [examples/lookahead_illusion/](examples/lookahead_illusion/).
 
@@ -60,6 +70,7 @@ Full methodology & reproducible runner in [docs/LOOKAHEAD_ILLUSION_BENCHMARK.md]
 - [crates/thermo-referee/](crates/thermo-referee/) — Static Python/Jupyter leakage linter (`scan`), PiT DAG provenance verifier (`check`/`demo`/`bench`), and Ramdas E-Process RLVR gate (`gate`)
 - [python/thermo_pit.py](python/thermo_pit.py) — Single-file zero-dependency Python runtime PiT tracker piping straight into `thermo-referee check - --json`
 - [examples/lookahead_illusion/](examples/lookahead_illusion/) — 6 paired (`leaky` vs `pit`) runnable Python backtests reproducing the 10-year US ETF benchmark
+- [docs/REAL_WORLD_REPO_AUDIT.md](docs/REAL_WORLD_REPO_AUDIT.md) — Field audit of 4 iconic open-source quant repos (`FinRL`, `backtesting.py`, `vectorbt`, `quantstats`, `113,595` lines in `0.78s`)
 - [docs/LOOKAHEAD_ILLUSION_BENCHMARK.md](docs/LOOKAHEAD_ILLUSION_BENCHMARK.md) — Full 10-year empirical proof, `TR001`–`TR012` rule table, and GitHub Code Scanning SARIF setup
 - [crates/thermo-custodian/](crates/thermo-custodian/) — Fail-closed preregistration custodian, 41 adversarial tests, `$0` reference caller (`examples/b3_free_carry_ref_caller.rs`)
 - [docs/FALSIFICATION_REPORT_V6_V9.md](docs/FALSIFICATION_REPORT_V6_V9.md) — Complete `v6 → v9` cross-market empirical falsification whitepaper

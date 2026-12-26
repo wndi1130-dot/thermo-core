@@ -35,5 +35,5 @@ pub use provenance::{
 };
 pub use scanner::{
     Finding, RULES, RuleSpec, ScanReport, Severity, render_human, render_sarif, scan_ipynb_source,
-    scan_path, scan_python_source,
+    scan_path, scan_path_with_options, scan_python_source,
 };

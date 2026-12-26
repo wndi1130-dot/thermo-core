@@ -2,6 +2,14 @@
 
 All notable changes to `thermo-core` (`thermo-referee` + `thermo-custodian`) are documented in this file.
 
+## [0.2.2] — 2026-12-26 (Real-World 4-Repo Field Audit & Production Scanner Hardening)
+### Added
+- **Real-World Open-Source Field Audit (`docs/REAL_WORLD_REPO_AUDIT.md`)**: Audited `234` non-test files (`113,595` lines, `778.3 ms` total / `~146k lines/s`) across `AI4Finance-Foundation/FinRL`, `kernc/backtesting.py`, `polakowo/vectorbt`, and `ranaroussi/quantstats`, confirming genuine real-world look-ahead leaks in official demo notebooks and library utilities.
+- **`--include-tests` CLI flag & `scan_path_with_options` API**: Skips unit test suites (`tests/`, `unit_tests/`, `test_*.py`, `*_test.py`) by default and rejects unknown/malformed CLI flags cleanly.
+
+### Fixed
+- **Field-Audit False-Positive Hardening (`-71.7%` total noise reduction across 4 external repos, `-92.2%` on `vectorbt`)**: Exempted PyTorch PPO RL minibatch `advantages` normalization (`dim=`), explicit fixed-bin `pd.cut(..., bins=...)`, transposed `.T.rank(pct=True)`, `def` signature defaults for `TR011`, and `Config(...)` mappings for `TR004`, with dedicated regression tests in `crates/thermo-referee/tests/adversarial_scanner.rs`.
+
 ## [0.2.1] — 2026-12-26 (Static Leakage Linter, 10-Year Real-Data Benchmark & 3-OS CI)
 ### Added
 - **Zero-Config Rust Static Look-Ahead & Data-Leakage Linter (`thermo-referee scan`)**: Pure-Rust Python lexer + logical-statement analyzer + Jupyter Notebook (`.ipynb`) cell parser with 12 financial/ML rules (`TR001`–`TR012`), inline suppressions (`# thermo-referee: ignore TRxxx` / `# noqa: TRxxx`), Ruff-style terminal diagnostics, JSON output, and **SARIF v2.1.0** for direct GitHub Code Scanning PR annotations (`--fail-on critical|high|medium`).

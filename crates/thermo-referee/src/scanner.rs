@@ -1285,9 +1285,29 @@ pub fn scan_python_source(
                     );
                 }
             }
-            if matches!(call_name, "qcut" | "cut")
+            if call_name == "qcut" && !stmt_has_causal_window(ts) && !stmt_has_train_ident(args) {
+                push_finding(
+                    &mut findings,
+                    &ignores,
+                    file_label,
+                    cell_index,
+                    &raw_lines,
+                    "TR004",
+                    call_line,
+                    call_col,
+                    stmt_end_line,
+                    "`qcut()` computes full-sample quantile boundaries using future observations"
+                        .to_owned(),
+                );
+            }
+            if call_name == "cut"
                 && !stmt_has_causal_window(ts)
                 && !stmt_has_train_ident(args)
+                && !args.windows(3).any(|w| {
+                    is_ident(&w[0], "bins")
+                        && is_sym(&w[1], '=')
+                        && !matches!(w[2].kind, TokKind::Number(_))
+                })
             {
                 push_finding(
                     &mut findings,
@@ -1299,9 +1319,8 @@ pub fn scan_python_source(
                     call_line,
                     call_col,
                     stmt_end_line,
-                    format!(
-                        "`{call_name}()` computes full-sample quantile/bin boundaries using future observations"
-                    ),
+                    "`cut()` with data-derived bins computes full-sample boundaries using future min/max"
+                        .to_owned(),
                 );
             }
             if is_method
@@ -1309,6 +1328,7 @@ pub fn scan_python_source(
                 && has_kwarg_bool(args, "pct", "True")
                 && !stmt_has_causal_window(ts)
                 && !ts.iter().any(|t| is_ident(t, "groupby"))
+                && !(i >= 2 && is_sym(&ts[i - 2], '.') && is_ident(&ts[i - 1], "T"))
                 && !args.windows(3).any(|w| {
                     is_ident(&w[0], "axis")
                         && is_sym(&w[1], '=')
@@ -1470,27 +1490,29 @@ pub fn scan_python_source(
                 }
             }
 
-            // TR011: Zero trading costs kwargs
-            for fee_key in ["commission", "fees", "fee", "slippage"] {
-                if kwarg_is_zero(args, fee_key) {
-                    push_finding(
-                        &mut findings,
-                        &ignores,
-                        file_label,
-                        cell_index,
-                        &raw_lines,
-                        "TR011",
-                        call_line,
-                        call_col,
-                        stmt_end_line,
-                        format!("`{call_name}()` sets `{fee_key}=0` (zero-friction backtest)"),
-                    );
+            // TR011: Zero trading costs kwargs (skip function signatures `def foo(..., fees=0.0):`)
+            if !is_ident(&ts[0], "def") && !is_ident(&ts[0], "async") {
+                for fee_key in ["commission", "fees", "fee", "slippage"] {
+                    if kwarg_is_zero(args, fee_key) {
+                        push_finding(
+                            &mut findings,
+                            &ignores,
+                            file_label,
+                            cell_index,
+                            &raw_lines,
+                            "TR011",
+                            call_line,
+                            call_col,
+                            stmt_end_line,
+                            format!("`{call_name}()` sets `{fee_key}=0` (zero-friction backtest)"),
+                        );
+                    }
                 }
             }
         }
 
-        // TR004 (Global z-score formula): requires `.mean()`, `.std()`, subtraction `-`, AND division `/`
-        // so `{"mu": r.mean(), "sd": r.std()}` or `threshold = r.mean() + 2 * r.std()` never FP!
+        // TR004 (Global z-score formula): requires `.mean()`, `.std()`, subtraction `-`, AND top-level `/`
+        // Excludes dict/Config definitions, scalar Sharpe formulas, and PyTorch RL minibatch `advantages` normalization.
         let has_mean = ts
             .windows(2)
             .any(|w| is_sym(&w[0], '.') && is_ident(&w[1], "mean"));
@@ -1498,11 +1520,36 @@ pub fn scan_python_source(
             .windows(2)
             .any(|w| is_sym(&w[0], '.') && is_ident(&w[1], "std"));
         let has_sub = ts.iter().any(|t| is_sym(t, '-'));
-        let has_div = ts.iter().any(|t| is_sym(t, '/'));
+        let has_top_level_div = {
+            let mut d = 0i32;
+            let mut found = false;
+            for t in rhs {
+                match t.kind {
+                    TokKind::Symbol('(' | '[' | '{') => d += 1,
+                    TokKind::Symbol(')' | ']' | '}') => d = (d - 1).max(0),
+                    TokKind::Symbol('/') if d == 0 => {
+                        found = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            found
+        };
+        let is_rl_minibatch_norm = lhs.iter().any(|t| match &t.kind {
+            TokKind::Ident(s) | TokKind::Str(s) => {
+                let l = s.to_ascii_lowercase();
+                l.contains("advantage") || l == "adv"
+            }
+            _ => false,
+        }) || ts
+            .windows(2)
+            .any(|w| is_ident(&w[0], "dim") && is_sym(&w[1], '='));
         if has_mean
             && has_std
             && has_sub
-            && has_div
+            && has_top_level_div
+            && !is_rl_minibatch_norm
             && !stmt_has_causal_window(ts)
             && !stmt_has_train_ident(ts)
             && !chrono_split_seen
@@ -1756,7 +1803,24 @@ pub fn scan_ipynb_source(
     Ok((all, total_lines))
 }
 
-fn collect_target_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+fn is_test_path(p: &Path, is_dir: bool) -> bool {
+    let name = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if is_dir {
+        matches!(name.as_str(), "tests" | "unit_tests" | "test" | "__tests__")
+    } else {
+        name.starts_with("test_") || name.ends_with("_test.py") || name == "conftest.py"
+    }
+}
+
+fn collect_target_files(
+    root: &Path,
+    include_tests: bool,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     if root.is_file() {
         out.push(root.to_path_buf());
         return Ok(());
@@ -1788,12 +1852,14 @@ fn collect_target_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), Strin
                     | "venv"
                     | ".mypy_cache"
                     | ".ruff_cache"
-            ) {
+            ) || (!include_tests && is_test_path(&p, true))
+            {
                 continue;
             }
-            collect_target_files(&p, out)?;
+            collect_target_files(&p, include_tests, out)?;
         } else if let Some(ext) = p.extension().and_then(|s| s.to_str())
             && matches!(ext.to_ascii_lowercase().as_str(), "py" | "ipynb")
+            && (include_tests || !is_test_path(&p, false))
         {
             out.push(p);
         }
@@ -1801,11 +1867,17 @@ fn collect_target_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), Strin
     Ok(())
 }
 
-/// Scan a file or directory recursively for Python (`.py`) and Jupyter Notebook (`.ipynb`) look-ahead leaks.
+/// Scan a file or directory recursively for Python (`.py`) and Jupyter Notebook (`.ipynb`) look-ahead leaks
+/// (skips unit test suites by default; use [`scan_path_with_options`] to include tests).
 pub fn scan_path(path: &Path) -> Result<ScanReport, String> {
+    scan_path_with_options(path, false)
+}
+
+/// Scan a file or directory with explicit control over whether unit test files/directories are included.
+pub fn scan_path_with_options(path: &Path, include_tests: bool) -> Result<ScanReport, String> {
     let t0 = Instant::now();
     let mut files = Vec::new();
-    collect_target_files(path, &mut files)?;
+    collect_target_files(path, include_tests, &mut files)?;
     files.sort();
 
     let mut findings = Vec::new();

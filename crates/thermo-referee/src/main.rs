@@ -9,14 +9,14 @@ use std::process::ExitCode;
 use thermo_referee::{
     EProcessSpec, PlanGraph, RefereeVerdict, Severity, benchmark_incremental_vs_rescan,
     build_demo_fixtures, evaluate_ramdas_eprocess, evaluate_rlvr_gate, render_human, render_sarif,
-    scan_path, verify_plan_graph,
+    scan_path_with_options, verify_plan_graph,
 };
 
 fn print_usage() {
     eprintln!(
         "thermo-referee — Deterministic Point-in-Time (PiT) Leakage Linter, DAG Verifier & E-Process CLI\n\
          Usage:\n\
-           thermo-referee scan <file_or_dir> [--format human|json|sarif] [--fail-on critical|high|medium]\n\
+           thermo-referee scan <file_or_dir> [--format human|json|sarif] [--fail-on critical|high|medium] [--include-tests]\n\
            thermo-referee demo\n\
            thermo-referee check <plan.json | -> [--json]\n\
            thermo-referee gate <returns.csv | -> [--downside-bound 0.02] [--family-size 1] [--hurdle-annual 0.0] [--days-per-year 365.25]\n\
@@ -314,11 +314,15 @@ fn cmd_scan(args: &[String]) -> ExitCode {
     };
     let mut format = "human";
     let mut fail_on = Severity::High;
+    let mut include_tests = false;
     let mut i = 1usize;
-    while i + 1 < args.len() {
+    while i < args.len() {
         match args[i].as_str() {
-            "--format" => format = args[i + 1].as_str(),
-            "--fail-on" => {
+            "--format" if i + 1 < args.len() => {
+                format = args[i + 1].as_str();
+                i += 2;
+            }
+            "--fail-on" if i + 1 < args.len() => {
                 if let Some(sev) = Severity::parse(&args[i + 1]) {
                     fail_on = sev;
                 } else {
@@ -328,13 +332,20 @@ fn cmd_scan(args: &[String]) -> ExitCode {
                     );
                     return ExitCode::from(1);
                 }
+                i += 2;
             }
-            _ => {}
+            "--include-tests" => {
+                include_tests = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("unknown or incomplete scan option '{other}'");
+                return ExitCode::from(1);
+            }
         }
-        i += 2;
     }
 
-    let report = match scan_path(Path::new(target)) {
+    let report = match scan_path_with_options(Path::new(target), include_tests) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("scan error: {e}");
