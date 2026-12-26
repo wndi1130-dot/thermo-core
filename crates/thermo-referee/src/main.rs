@@ -4,19 +4,22 @@
 use std::env;
 use std::fs;
 use std::io::{self, Read};
+use std::path::Path;
 use std::process::ExitCode;
 use thermo_referee::{
-    EProcessSpec, PlanGraph, RefereeVerdict, benchmark_incremental_vs_rescan, build_demo_fixtures,
-    evaluate_ramdas_eprocess, evaluate_rlvr_gate, verify_plan_graph,
+    EProcessSpec, PlanGraph, RefereeVerdict, Severity, benchmark_incremental_vs_rescan,
+    build_demo_fixtures, evaluate_ramdas_eprocess, evaluate_rlvr_gate, render_human, render_sarif,
+    scan_path, verify_plan_graph,
 };
 
 fn print_usage() {
     eprintln!(
-        "thermo-referee — Deterministic Point-in-Time (PiT) DAG Provenance & Anytime-Valid E-Process CLI\n\
+        "thermo-referee — Deterministic Point-in-Time (PiT) Leakage Linter, DAG Verifier & E-Process CLI\n\
          Usage:\n\
+           thermo-referee scan <file_or_dir> [--format human|json|sarif] [--fail-on critical|high|medium]\n\
            thermo-referee demo\n\
            thermo-referee check <plan.json | -> [--json]\n\
-           thermo-referee gate <returns.csv> [--downside-bound 0.02] [--family-size 1] [--hurdle-annual 0.0]\n\
+           thermo-referee gate <returns.csv | -> [--downside-bound 0.02] [--family-size 1] [--hurdle-annual 0.0] [--days-per-year 365.25]\n\
            thermo-referee bench [--days 500] [--features 20] [--runs 11]"
     );
 }
@@ -164,6 +167,7 @@ fn cmd_gate(args: &[String]) -> ExitCode {
     let mut b = 0.02_f64;
     let mut m = 1usize;
     let mut hurdle_ann = 0.0_f64;
+    let mut days_per_year = 365.25_f64;
     let mut i = 1usize;
     while i + 1 < args.len() {
         match args[i].as_str() {
@@ -180,6 +184,11 @@ fn cmd_gate(args: &[String]) -> ExitCode {
             "--hurdle-annual" => {
                 if let Ok(v) = args[i + 1].parse::<f64>() {
                     hurdle_ann = v;
+                }
+            }
+            "--days-per-year" => {
+                if let Ok(v) = args[i + 1].parse::<f64>() {
+                    days_per_year = v.max(1.0);
                 }
             }
             _ => {}
@@ -205,7 +214,7 @@ fn cmd_gate(args: &[String]) -> ExitCode {
         }
     };
     let mut ds = Vec::new();
-    let step_hurdle = (1.0 + hurdle_ann).max(1e-6).ln() / 365.25;
+    let step_hurdle = (1.0 + hurdle_ann).max(1e-6).ln() / days_per_year;
     for (li, line) in raw.lines().enumerate() {
         let tr = line.trim();
         if tr.is_empty() {
@@ -221,7 +230,7 @@ fn cmd_gate(args: &[String]) -> ExitCode {
         let d = if cols.len() >= 2
             && let Ok(r_b) = cols[1].trim().parse::<f64>()
         {
-            r_p - r_b - hurdle_ann / 365.25
+            r_p - r_b - hurdle_ann / days_per_year
         } else if hurdle_ann > 0.0 {
             (1.0 + r_p).max(1e-9).ln() - step_hurdle
         } else {
@@ -233,7 +242,7 @@ fn cmd_gate(args: &[String]) -> ExitCode {
         downside_bound_b: b,
         family_size_m: m,
         alpha: 0.05,
-        days_per_year: 365.25,
+        days_per_year,
     };
     let eval = evaluate_ramdas_eprocess(&ds, &spec);
     match serde_json::to_string_pretty(&eval) {
@@ -298,6 +307,70 @@ fn cmd_bench(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_scan(args: &[String]) -> ExitCode {
+    let Some(target) = args.first() else {
+        print_usage();
+        return ExitCode::from(1);
+    };
+    let mut format = "human";
+    let mut fail_on = Severity::High;
+    let mut i = 1usize;
+    while i + 1 < args.len() {
+        match args[i].as_str() {
+            "--format" => format = args[i + 1].as_str(),
+            "--fail-on" => {
+                if let Some(sev) = Severity::parse(&args[i + 1]) {
+                    fail_on = sev;
+                } else {
+                    eprintln!(
+                        "invalid --fail-on value '{}' (expected critical|high|medium)",
+                        args[i + 1]
+                    );
+                    return ExitCode::from(1);
+                }
+            }
+            _ => {}
+        }
+        i += 2;
+    }
+
+    let report = match scan_path(Path::new(target)) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("scan error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    match format {
+        "human" => print!("{}", render_human(&report)),
+        "json" => match serde_json::to_string_pretty(&report) {
+            Ok(js) => println!("{js}"),
+            Err(e) => {
+                eprintln!("json error: {e}");
+                return ExitCode::from(1);
+            }
+        },
+        "sarif" => match serde_json::to_string_pretty(&render_sarif(&report)) {
+            Ok(js) => println!("{js}"),
+            Err(e) => {
+                eprintln!("sarif json error: {e}");
+                return ExitCode::from(1);
+            }
+        },
+        other => {
+            eprintln!("unsupported --format '{other}' (expected human|json|sarif)");
+            return ExitCode::from(1);
+        }
+    }
+
+    if report.has_at_or_above(fail_on) {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let Some(cmd) = args.get(1).map(String::as_str) else {
@@ -305,6 +378,7 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     };
     match cmd {
+        "scan" => cmd_scan(&args[2..]),
         "demo" => cmd_demo(),
         "check" => cmd_check(&args[2..]),
         "gate" => cmd_gate(&args[2..]),

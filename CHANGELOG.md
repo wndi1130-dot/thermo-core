@@ -1,6 +1,13 @@
 # Changelog
 
-All notable changes to `thermo-core` (`thermo-custodian`) are documented in this file.
+All notable changes to `thermo-core` (`thermo-referee` + `thermo-custodian`) are documented in this file.
+
+## [0.2.1] — 2026-12-26 (Static Leakage Linter, 10-Year Real-Data Benchmark & 3-OS CI)
+### Added
+- **Zero-Config Rust Static Look-Ahead & Data-Leakage Linter (`thermo-referee scan`)**: Pure-Rust Python lexer + logical-statement analyzer + Jupyter Notebook (`.ipynb`) cell parser with 12 financial/ML rules (`TR001`–`TR012`), inline suppressions (`# thermo-referee: ignore TRxxx` / `# noqa: TRxxx`), Ruff-style terminal diagnostics, JSON output, and **SARIF v2.1.0** for direct GitHub Code Scanning PR annotations (`--fail-on critical|high|medium`).
+- **Single-File Zero-Dependency Python PiT Runtime Hook (`python/thermo_pit.py`)**: `PitSession` helper piping live release/vintage DAG traces straight into `thermo-referee check - --json`.
+- **10-Year Real-Data Empirical Proof (`docs/LOOKAHEAD_ILLUSION_BENCHMARK.md` + `examples/lookahead_illusion/`)**: 6 paired (`leaky` vs `pit`) runnable strategies evaluated across 14 real US ETFs (`2015–2024`, `2,516` trading days, `5 bps` cost), demonstrating that 4 of 6 single-line look-ahead bugs bypass Ramdas (2023) `MaxE >= 20` (up to `2.86×10²⁵`, Sharpe `+8.38`) while fixing the bug collapses all `6/6` to noise (`MaxE ≤ 1.27`), with `100%` scanner recall and `0%` false positives.
+- **Cross-Platform GitHub Actions Matrix**: Added `ubuntu-latest`, `macos-latest`, and `windows-latest` CI verification for `thermo-referee` + `--days-per-year` option in `thermo-referee gate`.
 
 ## [0.2.0] — 2026-12-26 (`feat/v9-custodian-hardening`)
 ### Fixed

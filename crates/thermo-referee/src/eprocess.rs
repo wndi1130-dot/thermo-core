@@ -34,6 +34,7 @@ pub struct EProcessEvaluation {
     pub jkp_eb_sharpe_tau040: f64,
     pub final_e_value: f64,
     pub max_e_value: f64,
+    pub log10_max_e: f64,
     pub evidence_pass: bool,
 }
 
@@ -96,9 +97,30 @@ pub fn evaluate_ramdas_eprocess(d_series: &[f64], spec: &EProcessSpec) -> EProce
     let t_years = (n as f64) / days_per_yr;
 
     let mut log_w = [0.0_f64; 4];
-    let mut max_e = 1.0_f64;
-    let mut final_e = 1.0_f64;
+    let mut max_log_e = 0.0_f64;
+    let mut final_log_e = 0.0_f64;
     let mut bound_violations = 0usize;
+
+    let log_mean_exp = |arr: &[f64; 4]| -> f64 {
+        let mut m_lw = f64::NEG_INFINITY;
+        for &v in arr {
+            if v.is_finite() && v > m_lw {
+                m_lw = v;
+            }
+        }
+        if !m_lw.is_finite() {
+            return f64::NEG_INFINITY;
+        }
+        let sum_exp: f64 = arr
+            .iter()
+            .map(|&v| if v.is_finite() { (v - m_lw).exp() } else { 0.0 })
+            .sum();
+        if sum_exp <= 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            m_lw + (0.25 * sum_exp).ln()
+        }
+    };
 
     for &d_t in d_series {
         if !d_t.is_finite() || d_t < -b {
@@ -114,24 +136,28 @@ pub fn evaluate_ramdas_eprocess(d_series: &[f64], spec: &EProcessSpec) -> EProce
                 log_w[k] += fac.ln();
             }
         }
-        let cur_e = 0.25
-            * log_w
-                .iter()
-                .map(|&lw| {
-                    if lw.is_finite() {
-                        lw.clamp(-60.0, 60.0).exp()
-                    } else {
-                        0.0
-                    }
-                })
-                .sum::<f64>();
-        if cur_e > max_e {
-            max_e = cur_e;
+        let cur_log_e = log_mean_exp(&log_w);
+        if cur_log_e > max_log_e {
+            max_log_e = cur_log_e;
         }
-        final_e = cur_e;
+        final_log_e = cur_log_e;
     }
 
-    let evidence_pass = bound_violations == 0 && n > 0 && max_e >= family_threshold;
+    let log10_max_e = max_log_e / std::f64::consts::LN_10;
+    let max_e = if max_log_e > 700.0 {
+        f64::MAX
+    } else {
+        max_log_e.exp()
+    };
+    let final_e = if !final_log_e.is_finite() {
+        0.0
+    } else if final_log_e > 700.0 {
+        f64::MAX
+    } else {
+        final_log_e.exp()
+    };
+
+    let evidence_pass = bound_violations == 0 && n > 0 && max_log_e >= family_threshold.ln();
     EProcessEvaluation {
         n_obs: n,
         downside_bound_b: b,
@@ -142,6 +168,7 @@ pub fn evaluate_ramdas_eprocess(d_series: &[f64], spec: &EProcessSpec) -> EProce
         jkp_eb_sharpe_tau040: jkp_empirical_bayes_sharpe(raw_sharpe, t_years, 0.40),
         final_e_value: final_e,
         max_e_value: max_e,
+        log10_max_e,
         evidence_pass,
     }
 }

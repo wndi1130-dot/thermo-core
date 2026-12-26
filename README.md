@@ -1,64 +1,71 @@
 # THERMO-CORE (`thermo-referee` + `thermo-custodian`)
 
-**Proof-carrying Point-in-Time (PiT) DAG provenance verifier, anytime-valid E-Process RLVR gate, and fail-closed preregistration custodian in pure safe Rust — paired with a `$18.28` cross-market falsification archive (`v6 → v9`).**
+**Ruff-speed pure-Rust static look-ahead & data-leakage linter for Python/Jupyter (`.py`/`.ipynb`, SARIF v2.1.0), compositional Point-in-Time (PiT) DAG provenance verifier, Ramdas (2023) anytime-valid E-Process RLVR gate, and fail-closed preregistration custodian.**
 
-> **Why this repository exists**: AI agents and quant researchers can now generate plausible backtests at near-zero cost, making **independent temporal-leakage and multiple-testing rejection** the real bottleneck. Across 4 research generations (`v6` US Equities, `v7` CME/OPRA Options, `v8/#4` CME Futures & Treasury Auctions, `v9` KRX Equities/ETFs + Crypto Perps + Prediction Markets), **100% of standalone alpha candidates were empirically falsified before risking live capital or touching sealed `2025–2026` holdouts** at **`$18.28`** total paid data spend.
+> **Why this repository exists**: AI agents and quant researchers can now generate plausible backtests at near-zero cost, making **independent temporal-leakage and multiple-testing rejection** the real bottleneck. On 10 years of real US ETF data (`2015–2024`, `2,516` trading days), **4 of 6 single-line look-ahead bugs fabricate fake anytime-valid E-Process passes (`MaxE` up to `10^41.42`, Sharpe `+8.39`) and collapse to noise (`MaxE ≤ 1.17`) when fixed**.
 
 ---
 
-## Try It in 30 Seconds (`thermo-referee` CLI + Python Emitter)
+## Try It in 15 Seconds (Zero Config, Any Python Repo or `.ipynb`)
 
 ```bash
-# 1. Run 5 canonical adversarial PiT fixtures + Ramdas (2023) E-Process RLVR gate
-cargo run --release -p thermo-referee -- demo
+# 1. Scan any Python backtest script, notebook (.ipynb), or repository for 12 look-ahead traps (TR001–TR012)
+cargo run --release -p thermo-referee -- scan examples/lookahead_illusion
+cargo run --release -p thermo-referee -- scan examples/lookahead_illusion --format sarif > referee.sarif
 
-# 2. Pipe a zero-dependency Python CPI-revision backtest trace straight into the Rust CLI
-#    (--mode leaky exits 2 with critical-path witness; --mode pit exits 0 with SHA-256 cert)
+# 2. Pipe a zero-dependency Python CPI-revision backtest trace straight into the PiT DAG verifier
 python crates/thermo-referee/examples/emit_macro_revision_trace.py --mode leaky | cargo run --release -p thermo-referee -- check - --json
 python crates/thermo-referee/examples/emit_macro_revision_trace.py --mode pit   | cargo run --release -p thermo-referee -- check - --json
 
-# 3. Benchmark O(|V|+|E|) incremental DAG propagation vs exact per-cutoff Rust ancestor rescan (S3)
+# 3. Run 5 canonical adversarial PiT fixtures + Ramdas (2023) E-Process RLVR gate + exact S3 CPU benchmark
+cargo run --release -p thermo-referee -- demo
 cargo run --release -p thermo-referee -- bench --days 1000 --features 20 --runs 11
 ```
 
-### Verified Engineering & Empirical Scorecard (`[V]`)
+---
+
+## Empirical Proof: The 10-Year Look-Ahead Illusion (`2015–2024` Real US ETFs, `5 bps/turnover`)
+
+Full methodology & reproducible runner in [docs/LOOKAHEAD_ILLUSION_BENCHMARK.md](docs/LOOKAHEAD_ILLUSION_BENCHMARK.md) and [examples/lookahead_illusion/](examples/lookahead_illusion/).
+
+| Trap (`2015–2024`, 14 US ETFs) | Leaky Sharpe | **True PiT Sharpe** | **Illusion (`ΔSR`)** | Ramdas `MaxE` (Leaky → PiT) | `thermo-referee scan` |
+|---|---:|---:|---:|---|---|
+| **1. Same-Bar Unlagged Close (`SPY`)** | **`+8.39`** | **`-0.74`** | **`+9.13`** | **`10^41.42` (PASS) → `1.17` (FAIL)** | **`TR006` / `CLEAN`** |
+| **2. Centered 20d Rolling MA (`SPY`)** | **`+2.51`** | **`+0.23`** | **`+2.29`** | **`10^10.30` (PASS) → `1.10` (FAIL)** | **`TR002` / `CLEAN`** |
+| **3. Full-Sample Z-Score (`TLT`)** | **`+0.33`** | **`+0.01`** | **`+0.33`** | `1.45` → `1.00` (FAIL) | **`TR004` / `CLEAN`** |
+| **4. Backward-Fill Missing Bars (`QQQ`)** | **`+2.57`** | **`+0.00`** | **`+2.57`** | **`10^5.67` (PASS) → `1.00` (FAIL)** | **`TR003` / `CLEAN`** |
+| **5. Full-Sample Top-3 Survivorship (`14 ETFs`)** | **`+0.63`** | **`-0.12`** | **`+0.75`** | `5.71` → `1.27` (FAIL) | **`TR009` / `CLEAN`** |
+| **6. Forward As-Of Monthly Regime (`SPY`)** | **`+0.97`** | **`-0.17`** | **`+1.14`** | **`28.18` (PASS) → `1.10` (FAIL)** | **`TR005` / `CLEAN`** |
+
+- **`thermo-referee scan` accuracy (`[V]`)**: **`6 / 6` leaky traps caught** + **`0 / 6` false positives** on PiT fixed scripts; self-contained 100-file corpus test in `cargo test`: **`100.0%` Precision, `100.0%` Recall**.
+
+---
+
+## Verified Engineering Scorecard (`[V]`)
 
 | Component | Verified Result |
 |---|---|
 | **Safety & Hygiene** | `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used)]`, **0** network crates, **0** lint suppressions |
-| **Workspace Verification** | `cargo fmt --check` PASS · `cargo clippy --workspace --all-targets -- -D warnings` 0 warnings · `cargo doc -D warnings` 0 warnings · **`52 / 52` tests PASS** (incl. 100-DAG exhaustive-path differential oracle) |
-| **`thermo-referee` CPU Benchmark** | `22,000` nodes / `59,980` edges / `1,000` decisions (11 runs median, exact `S3` comparator): **`16.34 ms`** incremental vs **`663.32 ms`** per-cutoff Rust rescan = **`40.58×`** (`verdicts_match = true`) |
-| **Zero-Cost Custodian Caller** | `cargo run -p thermo-custodian --example b3_free_carry_ref_caller` — live `WindowsHostResourceProbe`, `0` `i128` overflows, `2026` futures maturity CSV scan, clean `EconomicVerdict::Fail (CRO_CAPITAL_HURDLE)` |
-| **Falsification Archive** | Complete `v6 → v9` cross-market ledger (`$18.28` paid spend, `M=44`, `0/10` standalone + `0/10` KRX Layer 2 defensive filters) in [docs/FALSIFICATION_REPORT_V6_V9.md](docs/FALSIFICATION_REPORT_V6_V9.md) |
-
----
-
-## Two Crates, One Verification Stack
-
-### 1. `crates/thermo-referee` — Standalone PiT Provenance & E-Process CLI
-- **Compositional DAG Availability Propagation**:
-  `a(v) = max(t_release(v), t_receipt(v), max_{u in parents(v)} a(u)) + latency(v)`
-  returning **`PASS`** (with deterministic SHA-256 certificate), **`LEAK`** (with a **maximum-availability critical-path witness** across reads, lags, rolling windows, full-sample scalers, and vintage restatements), or **`UNKNOWN`** (missing release/vintage timestamps or opaque LLM pretraining cutoffs — never silently returning `PASS`).
-- **Anytime-Valid Sequential E-Process & RLVR Gate**:
-  Implements the **Ramdas–Grünwald–Vovk–Shafer (2023, *Statistical Science*)** 4-point grid mixture one-sided bounded supermartingale (`X_t = min(1, D_t / b)`, `Λ = {1/16, 1/4, 1/2, 1}`, Ville's inequality + family union bound `M / α`) alongside **Jensen–Kelly–Pedersen (2023, *JF*)** Empirical-Bayes Sharpe shrinkage, emitting binary RLVR reward `0` or `1`.
-  *Statistical preconditions*: Anytime-valid Type-I error control (`P_0(sup_t E_t >= M/α) <= α`) holds under the conditional null `E[D_t | F_{t-1}] <= 0` and an **ex-ante** lower bound `D_t >= -b` almost surely (never tuned post hoc on the sample; any observation with `D_t < -b` or non-finite fails closed).
-
-### 2. `crates/thermo-custodian` — Fail-Closed Preregistration & Ledger Library
-- **Single-Shot Preregistration & Hash-Chained Ledgers**: `Sealed → CandidatesRegistered → SingleEvalArmed → SingleEvalReturnsTouched → Settled | AbortedForensicHold` with OS file-lock fencing and cross-program `DataDomainKey` overlap blocking.
-- **Typed Binary & Structured CSV Date Scanning**: Supports UTF-8 CSV/JSON (including `DateScanPolicy::CsvObservationColumn` for futures with `2026+` maturities), declared-vs-actual domain window enforcement, and binary payloads (`.dbn`, `.f32`) via `open_forward_returns_binary<F>` *(trust boundary: caller-supplied decoder must cover every record in the payload)*.
-- **Non-Clone Monotonic Runtime Probes**: `ScopedPathAuditor` and `CheckedFixedPointAccumulator` are `!Clone` with zero reset APIs.
-- **Mandate-Separated Economic Kill-Switches**: `locked_v7_k2()` (`min_spanning_t_stat: Some(2.0)`) vs. `beta_trend_carry_charter()` (`min_spanning_t_stat: None`).
+| **Cross-Platform CI** | `thermo-referee` verified on **`ubuntu-latest` + `macos-latest` + `windows-latest`**; full workspace + `WindowsHostResourceProbe` verified on **`windows-latest`** |
+| **Static Leakage Linter (`scan`)** | Pure-Rust Python lexer + `.ipynb` notebook cell parser + **12 rules (`TR001`–`TR012`)** + `# thermo-referee: ignore` + **SARIF v2.1.0** GitHub Code Scanning output |
+| **PiT DAG Verifier (`check`/`bench`)** | `22,000` nodes / `59,980` edges / `1,000` decisions (11 runs median, exact `S3` comparator + 100-DAG exhaustive-path oracle): **`16.34 ms`** vs **`663.32 ms`** = **`40.58×`** (`verdicts_match = true`) |
+| **Statistical RLVR Gate (`gate`)** | Ramdas–Grünwald–Vovk–Shafer (2023) 4-point mixture bounded supermartingale (`E[D_t \| F_{t-1}] <= 0`, ex-ante `D_t >= -b`, Ville union bound `M/α`) + JKP (2023) Empirical-Bayes shrinkage |
+| **Preregistration Custodian** | Single-shot hash-chained ledger, typed binary & `2026+` futures maturity CSV scanning, `!Clone` monotonic runtime probes, `$0` reference caller (`b3_free_carry_ref_caller`) |
+| **Falsification Archive (`v6 → v9`)** | Complete cross-market falsification ledger (`$18.28` paid spend, `M=44`, `0/10` standalone + `0/10` KRX Layer 2 filters) in [docs/FALSIFICATION_REPORT_V6_V9.md](docs/FALSIFICATION_REPORT_V6_V9.md) |
 
 ---
 
 ## Repository Map
 
-- [crates/thermo-referee/](crates/thermo-referee/) — Standalone PiT DAG verifier, Ramdas E-Process CLI, 5 demo fixtures, CPU benchmark (`examples/cot_leak_trace.json`)
-- [crates/thermo-custodian/](crates/thermo-custodian/) — Core preregistration custodian, 41 adversarial tests, `$0` reference caller (`examples/b3_free_carry_ref_caller.rs`)
+- [crates/thermo-referee/](crates/thermo-referee/) — Static Python/Jupyter leakage linter (`scan`), PiT DAG provenance verifier (`check`/`demo`/`bench`), and Ramdas E-Process RLVR gate (`gate`)
+- [python/thermo_pit.py](python/thermo_pit.py) — Single-file zero-dependency Python runtime PiT tracker piping straight into `thermo-referee check - --json`
+- [examples/lookahead_illusion/](examples/lookahead_illusion/) — 6 paired (`leaky` vs `pit`) runnable Python backtests reproducing the 10-year US ETF benchmark
+- [docs/LOOKAHEAD_ILLUSION_BENCHMARK.md](docs/LOOKAHEAD_ILLUSION_BENCHMARK.md) — Full 10-year empirical proof, `TR001`–`TR012` rule table, and GitHub Code Scanning SARIF setup
+- [crates/thermo-custodian/](crates/thermo-custodian/) — Fail-closed preregistration custodian, 41 adversarial tests, `$0` reference caller (`examples/b3_free_carry_ref_caller.rs`)
 - [docs/FALSIFICATION_REPORT_V6_V9.md](docs/FALSIFICATION_REPORT_V6_V9.md) — Complete `v6 → v9` cross-market empirical falsification whitepaper
-- [.github/workflows/ci.yml](.github/workflows/ci.yml) — Clean-checkout Windows CI acceptance workflow
-- [CHANGELOG.md](CHANGELOG.md) · [LICENSE](LICENSE) (MIT)
+- [.github/workflows/ci.yml](.github/workflows/ci.yml) · [CHANGELOG.md](CHANGELOG.md) · [LICENSE](LICENSE) (MIT)
 
 ## Scope & Honest Limitations
-- `thermo-referee` certifies temporal dependencies explicitly represented in the supplied execution DAG; opaque pretrained LLM weights without release/pretraining metadata resolve to `UNKNOWN`, not `PASS`.
-- `thermo-custodian` is an in-process Rust governance library, not an OS/kernel sandbox or proven live alpha engine; Windows CI acceptance is verified via `WindowsHostResourceProbe`.
+- `thermo-referee scan` detects syntactic and intra-file dataflow look-ahead patterns without executing Python; inter-procedural aliases across custom C extensions or external vintage databases should be paired with runtime DAG certification (`python/thermo_pit.py` → `thermo-referee check -`).
+- `thermo-referee gate` guarantees anytime-valid Type-I error control (`P_0(sup_t E_t >= M/α) <= α`) strictly under the conditional null `E[D_t | F_{t-1}] <= 0` and an ex-ante fixed lower bound `D_t >= -b` a.s. (any violation fails closed).
+- `thermo-custodian` is an in-process Rust governance library, not an OS/kernel sandbox or live alpha engine.

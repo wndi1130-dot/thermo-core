@@ -16,8 +16,13 @@
 //!   and ex-ante known downside bound `D_t >= -b` a.s.) + Jensen–Kelly–Pedersen (2023)
 //!   Empirical-Bayes shrinkage + combined binary RLVR reward gate `G_{j,t+1}`.
 
+//! - [`scanner`]: Zero-config pure-Rust Python (`.py`) & Jupyter Notebook (`.ipynb`) static
+//!   look-ahead & data-leakage linter (`TR001`–`TR012`) with Ruff-style human, JSON, and
+//!   SARIF v2.1.0 (GitHub Code Scanning) output.
+
 pub mod eprocess;
 pub mod provenance;
+pub mod scanner;
 
 pub use eprocess::{
     EProcessEvaluation, EProcessSpec, RlvrGateVerdict, evaluate_ramdas_eprocess,
@@ -27,4 +32,8 @@ pub use provenance::{
     BenchReport, NodeKind, PlanGraph, PlanNode, RefereeError, RefereeVerdict, WitnessHop,
     benchmark_incremental_vs_rescan, build_demo_fixtures, verify_plan_graph,
     verify_plan_graph_rescan_comparator,
+};
+pub use scanner::{
+    Finding, RULES, RuleSpec, ScanReport, Severity, render_human, render_sarif, scan_ipynb_source,
+    scan_path, scan_python_source,
 };
