@@ -8,8 +8,9 @@ use std::path::Path;
 use std::process::ExitCode;
 use thermo_referee::{
     EProcessSpec, PlanGraph, RefereeVerdict, Severity, benchmark_incremental_vs_rescan,
-    build_demo_fixtures, evaluate_ramdas_eprocess, evaluate_rlvr_gate, render_human, render_sarif,
-    scan_path_with_options, verify_plan_graph,
+    build_demo_fixtures, evaluate_combined_eprocess, evaluate_ebh_fdr,
+    evaluate_ons_betting_eprocess, evaluate_ramdas_eprocess, evaluate_rlvr_gate, render_human,
+    render_sarif, scan_path_with_options, verify_plan_graph,
 };
 
 fn print_usage() {
@@ -19,7 +20,8 @@ fn print_usage() {
            thermo-referee scan <file_or_dir> [--format human|json|sarif] [--fail-on critical|high|medium] [--include-tests]\n\
            thermo-referee demo\n\
            thermo-referee check <plan.json | -> [--json]\n\
-           thermo-referee gate <returns.csv | -> [--downside-bound 0.02] [--family-size 1] [--hurdle-annual 0.0] [--days-per-year 365.25]\n\
+           thermo-referee gate <returns.csv | -> [--method grid|ons|combined] [--ret-col NAME] [--bench-col NAME] [--downside-bound 0.02] [--family-size 1] [--alpha 0.05] [--hurdle-annual 0.0] [--days-per-year 365.25]\n\
+           thermo-referee ebh <evalues.csv | -> [--alpha 0.05] [--family-size M]\n\
            thermo-referee bench [--days 500] [--features 20] [--runs 11]"
     );
 }
@@ -166,32 +168,316 @@ fn cmd_gate(args: &[String]) -> ExitCode {
     };
     let mut b = 0.02_f64;
     let mut m = 1usize;
+    let mut alpha = 0.05_f64;
     let mut hurdle_ann = 0.0_f64;
     let mut days_per_year = 365.25_f64;
+    let mut method = "combined";
+    let mut ret_col_opt: Option<String> = None;
+    let mut bench_col_opt: Option<String> = None;
+
     let mut i = 1usize;
-    while i + 1 < args.len() {
-        match args[i].as_str() {
-            "--downside-bound" => {
-                if let Ok(v) = args[i + 1].parse::<f64>() {
-                    b = v;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        if i + 1 >= args.len() {
+            eprintln!("missing value for flag '{flag}'");
+            return ExitCode::from(1);
+        }
+        let val = args[i + 1].as_str();
+        match flag {
+            "--method" => method = val,
+            "--ret-col" => ret_col_opt = Some(val.to_owned()),
+            "--bench-col" => bench_col_opt = Some(val.to_owned()),
+            "--downside-bound" => match val.parse::<f64>() {
+                Ok(v) if v.is_finite() && v > 0.0 => b = v,
+                _ => {
+                    eprintln!("invalid --downside-bound '{val}' (must be positive finite f64)");
+                    return ExitCode::from(1);
+                }
+            },
+            "--family-size" => match val.parse::<usize>() {
+                Ok(v) if v >= 1 => m = v,
+                _ => {
+                    eprintln!("invalid --family-size '{val}' (must be integer >= 1)");
+                    return ExitCode::from(1);
+                }
+            },
+            "--alpha" => match val.parse::<f64>() {
+                Ok(v) if v.is_finite() && v > 0.0 && v <= 0.5 => alpha = v,
+                _ => {
+                    eprintln!("invalid --alpha '{val}' (must be in (0, 0.5])");
+                    return ExitCode::from(1);
+                }
+            },
+            "--hurdle-annual" => match val.parse::<f64>() {
+                Ok(v) if v.is_finite() => hurdle_ann = v,
+                _ => {
+                    eprintln!("invalid --hurdle-annual '{val}'");
+                    return ExitCode::from(1);
+                }
+            },
+            "--days-per-year" => match val.parse::<f64>() {
+                Ok(v) if v.is_finite() && v >= 1.0 => days_per_year = v,
+                _ => {
+                    eprintln!("invalid --days-per-year '{val}' (must be >= 1.0)");
+                    return ExitCode::from(1);
+                }
+            },
+            other => {
+                eprintln!("unknown gate flag '{other}'");
+                return ExitCode::from(1);
+            }
+        }
+        i += 2;
+    }
+
+    let raw = if path == "-" {
+        let mut buf = String::new();
+        match io::stdin().read_to_string(&mut buf) {
+            Ok(_) => buf,
+            Err(e) => {
+                eprintln!("error reading stdin: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error reading '{path}': {e}");
+                return ExitCode::from(1);
+            }
+        }
+    };
+
+    let non_empty: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        eprintln!("error: input CSV is empty");
+        return ExitCode::from(1);
+    }
+
+    let first_cols: Vec<&str> = non_empty[0].split(',').map(str::trim).collect();
+    let first_is_header = first_cols.iter().any(|c| c.parse::<f64>().is_err());
+
+    let (ret_idx, bench_idx, data_start) = if first_is_header {
+        let lower_hdr: Vec<String> = first_cols.iter().map(|c| c.to_ascii_lowercase()).collect();
+        let r_idx = if let Some(ref name) = ret_col_opt {
+            let nl = name.to_ascii_lowercase();
+            let Some(pos) = lower_hdr.iter().position(|h| h == &nl) else {
+                eprintln!(
+                    "error: --ret-col '{name}' not found in CSV header {:?}",
+                    first_cols
+                );
+                return ExitCode::from(1);
+            };
+            pos
+        } else if first_cols.len() == 1 {
+            0
+        } else {
+            const RET_NAMES: [&str; 9] = [
+                "ret",
+                "return",
+                "returns",
+                "strat_ret",
+                "strategy_ret",
+                "pnl",
+                "d",
+                "excess_ret",
+                "r_p",
+            ];
+            let Some(pos) = lower_hdr
+                .iter()
+                .position(|h| RET_NAMES.contains(&h.as_str()))
+            else {
+                eprintln!(
+                    "error: multi-column CSV {:?} requires explicit --ret-col <name> (refusing to guess index vs return columns)",
+                    first_cols
+                );
+                return ExitCode::from(1);
+            };
+            pos
+        };
+        let b_idx = if let Some(ref name) = bench_col_opt {
+            let nl = name.to_ascii_lowercase();
+            let Some(pos) = lower_hdr.iter().position(|h| h == &nl) else {
+                eprintln!(
+                    "error: --bench-col '{name}' not found in CSV header {:?}",
+                    first_cols
+                );
+                return ExitCode::from(1);
+            };
+            Some(pos)
+        } else {
+            const BENCH_NAMES: [&str; 5] = ["bench", "benchmark", "rf", "tbill", "r_b"];
+            lower_hdr
+                .iter()
+                .position(|h| BENCH_NAMES.contains(&h.as_str()))
+                .filter(|&p| p != r_idx)
+        };
+        (r_idx, b_idx, 1usize)
+    } else {
+        if first_cols.len() > 1 {
+            eprintln!(
+                "error: headerless multi-column CSV ({} columns) rejected fail-closed (indexed CSVs like `0,0.01` or `20240102,0.01` cannot be parsed safely without named headers)",
+                first_cols.len()
+            );
+            return ExitCode::from(1);
+        }
+        if ret_col_opt.is_some() || bench_col_opt.is_some() {
+            eprintln!("error: --ret-col/--bench-col specified on headerless CSV");
+            return ExitCode::from(1);
+        }
+        (0usize, None, 0usize)
+    };
+
+    let mut ds = Vec::new();
+    let step_hurdle = (1.0 + hurdle_ann).max(1e-6).ln() / days_per_year;
+    for (row_offset, line) in non_empty.iter().enumerate().skip(data_start) {
+        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+        let Some(r_raw) = cols.get(ret_idx) else {
+            eprintln!(
+                "error: CSV row {} has {} column(s), missing return column index {}",
+                row_offset + 1,
+                cols.len(),
+                ret_idx
+            );
+            return ExitCode::from(1);
+        };
+        let Ok(r_p) = r_raw.parse::<f64>() else {
+            eprintln!(
+                "error: unparseable return '{}' at CSV row {} (fail-closed; refusing to drop rows)",
+                r_raw,
+                row_offset + 1
+            );
+            return ExitCode::from(1);
+        };
+        let d = if let Some(bi) = bench_idx {
+            let Some(b_raw) = cols.get(bi) else {
+                eprintln!(
+                    "error: CSV row {} missing benchmark column index {}",
+                    row_offset + 1,
+                    bi
+                );
+                return ExitCode::from(1);
+            };
+            let Ok(r_b) = b_raw.parse::<f64>() else {
+                eprintln!(
+                    "error: unparseable benchmark '{}' at CSV row {}",
+                    b_raw,
+                    row_offset + 1
+                );
+                return ExitCode::from(1);
+            };
+            r_p - r_b - hurdle_ann / days_per_year
+        } else if hurdle_ann > 0.0 {
+            (1.0 + r_p).max(1e-9).ln() - step_hurdle
+        } else {
+            r_p
+        };
+        ds.push(d);
+    }
+
+    if ds.is_empty() {
+        eprintln!("error: CSV contains zero data observations");
+        return ExitCode::from(1);
+    }
+
+    let spec = EProcessSpec {
+        downside_bound_b: b,
+        family_size_m: m,
+        alpha,
+        days_per_year,
+    };
+    match method {
+        "combined" => {
+            let eval = evaluate_combined_eprocess(&ds, &spec);
+            match serde_json::to_string_pretty(&eval) {
+                Ok(js) => println!("{js}"),
+                Err(e) => {
+                    eprintln!("json error: {e}");
+                    return ExitCode::from(1);
                 }
             }
-            "--family-size" => {
-                if let Ok(v) = args[i + 1].parse::<usize>() {
-                    m = v;
+            if eval.evidence_pass {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            }
+        }
+        "ons" => {
+            let eval = evaluate_ons_betting_eprocess(&ds, &spec);
+            match serde_json::to_string_pretty(&eval) {
+                Ok(js) => println!("{js}"),
+                Err(e) => {
+                    eprintln!("json error: {e}");
+                    return ExitCode::from(1);
                 }
             }
-            "--hurdle-annual" => {
-                if let Ok(v) = args[i + 1].parse::<f64>() {
-                    hurdle_ann = v;
+            if eval.evidence_pass {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            }
+        }
+        "grid" => {
+            let eval = evaluate_ramdas_eprocess(&ds, &spec);
+            match serde_json::to_string_pretty(&eval) {
+                Ok(js) => println!("{js}"),
+                Err(e) => {
+                    eprintln!("json error: {e}");
+                    return ExitCode::from(1);
                 }
             }
-            "--days-per-year" => {
-                if let Ok(v) = args[i + 1].parse::<f64>() {
-                    days_per_year = v.max(1.0);
-                }
+            if eval.evidence_pass {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
             }
-            _ => {}
+        }
+        other => {
+            eprintln!("unsupported --method '{other}' (expected grid|ons|combined)");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_ebh(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        print_usage();
+        return ExitCode::from(1);
+    };
+    let mut alpha = 0.05_f64;
+    let mut family_size_opt: Option<usize> = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        if i + 1 >= args.len() {
+            eprintln!("missing value for flag '{flag}'");
+            return ExitCode::from(1);
+        }
+        let val = args[i + 1].as_str();
+        match flag {
+            "--alpha" => match val.parse::<f64>() {
+                Ok(v) if v.is_finite() && v > 0.0 && v <= 0.5 => alpha = v,
+                _ => {
+                    eprintln!("invalid --alpha '{val}'");
+                    return ExitCode::from(1);
+                }
+            },
+            "--family-size" => match val.parse::<usize>() {
+                Ok(v) if v >= 1 => family_size_opt = Some(v),
+                _ => {
+                    eprintln!("invalid --family-size '{val}'");
+                    return ExitCode::from(1);
+                }
+            },
+            other => {
+                eprintln!("unknown ebh flag '{other}'");
+                return ExitCode::from(1);
+            }
         }
         i += 2;
     }
@@ -213,46 +499,75 @@ fn cmd_gate(args: &[String]) -> ExitCode {
             }
         }
     };
-    let mut ds = Vec::new();
-    let step_hurdle = (1.0 + hurdle_ann).max(1e-6).ln() / days_per_year;
-    for (li, line) in raw.lines().enumerate() {
-        let tr = line.trim();
-        if tr.is_empty() {
-            continue;
-        }
-        let cols: Vec<&str> = tr.split(',').collect();
-        let Ok(r_p) = cols[0].trim().parse::<f64>() else {
-            if li == 0 {
-                continue;
-            }
-            continue;
-        };
-        let d = if cols.len() >= 2
-            && let Ok(r_b) = cols[1].trim().parse::<f64>()
-        {
-            r_p - r_b - hurdle_ann / days_per_year
-        } else if hurdle_ann > 0.0 {
-            (1.0 + r_p).max(1e-9).ln() - step_hurdle
-        } else {
-            r_p
-        };
-        ds.push(d);
+    let non_empty: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        eprintln!("error: e-value CSV is empty");
+        return ExitCode::from(1);
     }
-    let spec = EProcessSpec {
-        downside_bound_b: b,
-        family_size_m: m,
-        alpha: 0.05,
-        days_per_year,
+    let mut cands = Vec::new();
+    for (li, line) in non_empty.iter().enumerate() {
+        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+        if li == 0 {
+            let last_is_num = cols.last().is_some_and(|c| c.parse::<f64>().is_ok());
+            if !last_is_num {
+                continue; // skip header row
+            }
+        }
+        let (id, e_raw) = if cols.len() == 2 {
+            (cols[0].to_owned(), cols[1])
+        } else if cols.len() == 1 {
+            (format!("cand_{li}"), cols[0])
+        } else {
+            eprintln!(
+                "error: row {} has {} columns (expected `id,e_value` or `e_value`)",
+                li + 1,
+                cols.len()
+            );
+            return ExitCode::from(1);
+        };
+        let Ok(e_val) = e_raw.parse::<f64>() else {
+            eprintln!(
+                "error: unparseable e-value '{}' at row {} (fail-closed; refusing to shrink M)",
+                e_raw,
+                li + 1
+            );
+            return ExitCode::from(1);
+        };
+        if !e_val.is_finite() || e_val < 0.0 {
+            eprintln!(
+                "error: invalid negative/non-finite e-value '{}' at row {}",
+                e_raw,
+                li + 1
+            );
+            return ExitCode::from(1);
+        }
+        cands.push((id, e_val));
+    }
+    let m = match family_size_opt {
+        Some(explicit_m) if explicit_m < cands.len() => {
+            eprintln!(
+                "error: --family-size {} is smaller than parsed candidates {}",
+                explicit_m,
+                cands.len()
+            );
+            return ExitCode::from(1);
+        }
+        Some(explicit_m) => explicit_m,
+        None => cands.len(),
     };
-    let eval = evaluate_ramdas_eprocess(&ds, &spec);
-    match serde_json::to_string_pretty(&eval) {
+    let rep = evaluate_ebh_fdr(&cands, alpha, m);
+    match serde_json::to_string_pretty(&rep) {
         Ok(js) => println!("{js}"),
         Err(e) => {
             eprintln!("json error: {e}");
             return ExitCode::from(1);
         }
     }
-    if eval.evidence_pass {
+    if rep.discoveries > 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(2)
@@ -393,6 +708,7 @@ fn main() -> ExitCode {
         "demo" => cmd_demo(),
         "check" => cmd_check(&args[2..]),
         "gate" => cmd_gate(&args[2..]),
+        "ebh" => cmd_ebh(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
         _ => {
             print_usage();

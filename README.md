@@ -1,6 +1,6 @@
 # THERMO-CORE (`thermo-referee` + `thermo-custodian`)
 
-**Ruff-speed pure-Rust static look-ahead & data-leakage linter for Python/Jupyter (`.py`/`.ipynb`, SARIF v2.1.0), compositional Point-in-Time (PiT) DAG provenance verifier, Ramdas (2023) anytime-valid E-Process RLVR gate, and fail-closed preregistration custodian.**
+**Three-layer fail-closed quantitative verification stack in pure safe Rust + zero-dep Python: static Python/Jupyter leakage linter (`scan`, SARIF v2.1.0), compositional PiT DAG verifier (`check`) + black-box prefix-invariance oracle (`probe_causality`), adaptive ONS/Grid supermartingale E-Process & `e-BH` FDR gate (`gate`/`ebh`), and single-shot preregistration custodian.**
 
 > **Why this repository exists**: AI agents and quant researchers can now generate plausible backtests at near-zero cost, making **independent temporal-leakage and multiple-testing rejection** the real bottleneck. On 10 years of real US ETF data (`2015–2024`, `2,516` trading days), **4 of 6 single-line look-ahead bugs fabricate fake anytime-valid E-Process passes (`MaxE` up to `10^41.42`, Sharpe `+8.39`) and collapse to noise (`MaxE ≤ 1.17`) when fixed**.
 
@@ -31,8 +31,8 @@ Full line-by-line report in [docs/REAL_WORLD_REPO_AUDIT.md](docs/REAL_WORLD_REPO
 - **`FinRL` (`examples/FinRL_PortfolioOptimizationEnv_Demo.ipynb`, Cell 14 → 15, `TR004`)**: Fits `GroupByScaler(MaxAbsScaler).fit_transform(portfolio_raw_df)` over the full `2011–2022` panel **before** splitting `2011–2019` train vs `2020–2022` test sets.
 - **`FinRL` (`finrl/applications/stock_trading/fundamental_stock_trading.py:306`, `TR003`)**: Runs `processed_full.bfill(axis="rows")` on quarterly `EPS`/`BPS`/`DPS` ratios **before** `data_split`, leaking future quarterly earnings backward across days and tickers.
 - **`backtesting.py` (`doc/examples/Trading with Machine Learning.py:138` & `.ipynb`, `TR007`)**: Calls `train_test_split(X, y, test_size=.5, random_state=0)` with default `shuffle=True` on sequential financial time series.
-- **`backtesting.py` (`backtesting/lib.py:473`, `TR003`)**: `TrailingStrategy.set_atr_periods` backfills bars `0..98` with bar `99`'s future 100-day ATR via `.rolling(periods).mean().bfill()`.
-- Field-driven hardening (`v0.2.1 → v0.2.2`) cut false-positive noise across the 4 repos by **`-71.7%`** (`92 → 26` findings across `234` non-test files, `-92.2%` on `vectorbt`).
+- **`backtesting.py` (`backtesting/lib.py:473`, `TR003`)**: `TrailingStrategy.set_atr_periods` backfills the first `100` bars (`0..99`) with bar `100`'s future 100-day ATR via `.rolling(periods).mean().bfill()`.
+- Field-driven hardening (`v0.2.1 → v0.2.2`) excluded `53` unit-test fixture findings (`--include-tests` opt-in) and reduced non-test findings from `39 → 26` (`-33.3%`; `-71.7%` overall across `234` non-test files, `-92.2%` on `vectorbt`).
 
 ### 2. The 10-Year Look-Ahead Illusion (`2015–2024` Real US ETFs, `5 bps/turnover`)
 
@@ -47,7 +47,7 @@ Full methodology & reproducible runner in [docs/LOOKAHEAD_ILLUSION_BENCHMARK.md]
 | **5. Full-Sample Top-3 Survivorship (`14 ETFs`)** | **`+0.63`** | **`-0.12`** | **`+0.75`** | `5.71` → `1.27` (FAIL) | **`TR009` / `CLEAN`** |
 | **6. Forward As-Of Monthly Regime (`SPY`)** | **`+0.97`** | **`-0.17`** | **`+1.14`** | **`28.18` (PASS) → `1.10` (FAIL)** | **`TR005` / `CLEAN`** |
 
-- **`thermo-referee scan` accuracy (`[V]`)**: **`6 / 6` leaky traps caught** + **`0 / 6` false positives** on PiT fixed scripts; self-contained 100-file corpus test in `cargo test`: **`100.0%` Precision, `100.0%` Recall**.
+- **`thermo-referee scan` & `probe_causality` (`[V]`)**: Static `scan` caught **`6 / 6` leaky traps** with **`0 / 6` false positives** on PiT fixed scripts; black-box `probe_causality` caught multi-bar leaks (`02`, `03`, `05`, `06`, plus 2D weight matrices, sparse NaN `bfill`, and event-style indices) without reading source code while passing all `6 / 6` PiT scripts.
 
 ---
 
@@ -59,7 +59,8 @@ Full methodology & reproducible runner in [docs/LOOKAHEAD_ILLUSION_BENCHMARK.md]
 | **Cross-Platform CI** | `thermo-referee` verified on **`ubuntu-latest` + `macos-latest` + `windows-latest`**; full workspace + `WindowsHostResourceProbe` verified on **`windows-latest`** |
 | **Static Leakage Linter (`scan`)** | Pure-Rust Python lexer + `.ipynb` notebook cell parser + **12 rules (`TR001`–`TR012`)** + `# thermo-referee: ignore` + **SARIF v2.1.0** GitHub Code Scanning output |
 | **PiT DAG Verifier (`check`/`bench`)** | `22,000` nodes / `59,980` edges / `1,000` decisions (11 runs median, exact `S3` comparator + 100-DAG exhaustive-path oracle): **`16.34 ms`** vs **`663.32 ms`** = **`40.58×`** (`verdicts_match = true`) |
-| **Statistical RLVR Gate (`gate`)** | Ramdas–Grünwald–Vovk–Shafer (2023) 4-point mixture bounded supermartingale (`E[D_t \| F_{t-1}] <= 0`, ex-ante `D_t >= -b`, Ville union bound `M/α`) + JKP (2023) Empirical-Bayes shrinkage |
+| **Statistical RLVR Gate (`gate` / `ebh`)** | Ramdas (2023) 4-point Grid + Waudby-Smith & Ramdas (2024, *JRSS-B*) Adaptive ONS betting supermartingale + combined `0.5*Grid + 0.5*ONS` mixture (`--method combined`), Wang & Ramdas (2022, *JRSS-B*) `e-BH` FDR (`ebh`), Lo (2002)-scaled JKP (2023) Empirical-Bayes Sharpe, fail-closed CSV header & flag validation |
+| **Black-Box Causality Oracle (`python/thermo_pit.py`)** | `probe_causality(strategy_fn, df)`: mutation-safe prefix-invariance oracle supporting 1D Series, 2D weight matrices, sparse event indices, NaN-adjacent cuts, multi-ticker `time_col` panels, and determinism/past-sensitivity guards (`PASS`/`LEAK`/`NON_DETERMINISTIC`/`INCONCLUSIVE`) |
 | **Preregistration Custodian** | Single-shot hash-chained ledger, typed binary & `2026+` futures maturity CSV scanning, `!Clone` monotonic runtime probes, `$0` reference caller (`b3_free_carry_ref_caller`) |
 | **Falsification Archive (`v6 → v9`)** | Complete cross-market falsification ledger (`$18.28` paid spend, `M=44`, `0/10` standalone + `0/10` KRX Layer 2 filters) in [docs/FALSIFICATION_REPORT_V6_V9.md](docs/FALSIFICATION_REPORT_V6_V9.md) |
 

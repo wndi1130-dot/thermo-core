@@ -25,8 +25,10 @@ pub mod provenance;
 pub mod scanner;
 
 pub use eprocess::{
-    EProcessEvaluation, EProcessSpec, RlvrGateVerdict, evaluate_ramdas_eprocess,
-    evaluate_rlvr_gate, jkp_empirical_bayes_sharpe,
+    CombinedEProcessEvaluation, EProcessEvaluation, EProcessSpec, EbhDiscovery, EbhReport,
+    OnsBettingEvaluation, RlvrGateVerdict, evaluate_combined_eprocess, evaluate_ebh_fdr,
+    evaluate_ons_betting_eprocess, evaluate_ramdas_eprocess, evaluate_rlvr_gate,
+    jkp_empirical_bayes_sharpe,
 };
 pub use provenance::{
     BenchReport, NodeKind, PlanGraph, PlanNode, RefereeError, RefereeVerdict, WitnessHop,

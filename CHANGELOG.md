@@ -2,6 +2,18 @@
 
 All notable changes to `thermo-core` (`thermo-referee` + `thermo-custodian`) are documented in this file.
 
+## [0.3.0] — 2026-12-26 (Claude Opus Quality Hardening, Adaptive ONS E-Process, `e-BH` FDR & Black-Box Causality Oracle)
+### Added
+- **Adaptive ONS Betting Supermartingale & Combined Mixture (`crates/thermo-referee/src/eprocess.rs`)**: Implemented Waudby-Smith & Ramdas (2024, *JRSS-B*) Online Newton Step predictable betting E-Process (`evaluate_ons_betting_eprocess`), valid equal-weight `0.5 * E_grid + 0.5 * E_ons` mixture (`evaluate_combined_eprocess`, CLI `--method combined`), and Wang & Ramdas (2022, *JRSS-B*) `e-BH` FDR control (`evaluate_ebh_fdr`, CLI `thermo-referee ebh`).
+- **Black-Box Prefix-Invariance Causality Oracle (`python/thermo_pit.py::probe_causality`)**: Mutation-safe black-box $\mathcal{F}_t$-measurability verifier supporting 1D Series, 2D portfolio weight matrices, sparse event-index presence/absence shifts, NaN-adjacent cuts for sparse `bfill` leaks, multi-ticker `time_col` panels, position-independent monotone horizon shocks, and determinism + past-sensitivity checks (`PASS`/`LEAK`/`NON_DETERMINISTIC`/`INCONCLUSIVE`).
+- **Cross-Cell `.ipynb` Context & Multi-Line Z-Score Taint Tracking (`crates/thermo-referee/src/scanner.rs`)**: Persists variable/guard context across notebook cells (`ScanContext`), tracks split multi-line `mu = x.mean(); sd = x.std(); z = (x - mu) / sd`, catches separate `.fit(X_all)` and `.backfill()`, skips `.ipynb_checkpoints/`, and records unreadable/non-UTF-8 files in `skipped_files` instead of aborting scans.
+
+### Fixed (Claude Opus 4.6 Independent Quality Audit)
+- **Fail-Closed `gate` & `ebh` CSV/CLI Parsing (`main.rs`)**: Rejects headerless multi-column indexed CSVs (`0,0.01`, `20240102,0.01`), unknown/malformed flags, and unparseable rows fail-closed (exit 1); adds explicit `--ret-col`, `--bench-col`, `--alpha`, and `--family-size` validation.
+- **Canonical Full-Topology Certificate & Strict Graph Validation (`provenance.rs`)**: `sha256_certificate` now hashes the full canonical `PlanGraph` (including `parents`, `kind`, latency, `event_time`, pretraining cutoff, and `content_sha256`); added `#[serde(deny_unknown_fields)]`, `release_time < event_time` rejection, `PretrainedModel` dual timestamp requirement, and overflow-safe latency addition.
+- **Lo (2002) Per-Period JKP Variance Scaling (`eprocess.rs`)**: Fixed `jkp_empirical_bayes_sharpe` to divide `sr_hat^2` by `days_per_year` so shrunk Sharpe stays monotonic at high raw Sharpes.
+- **Scanner Heuristic Tightening (`scanner.rs`)**: Removed file-wide `chrono_split_seen` mute latch, closed `fit_transform(pd.concat([X_train, X_test]))` bypass, restricted `TR006` shift suppression strictly to the signal operand (`signal * returns.shift(1)` now caught; `signal * returns.shift(-1)` allowed), preserved `lagged_vars` across `.fillna()`/`.clip()`/`.astype()`, and exempted `groupby().transform(qcut)` and positional list `pd.cut(x, [0, 10, 20])`.
+
 ## [0.2.2] — 2026-12-26 (Real-World 4-Repo Field Audit & Production Scanner Hardening)
 ### Added
 - **Real-World Open-Source Field Audit (`docs/REAL_WORLD_REPO_AUDIT.md`)**: Audited `234` non-test files (`113,595` lines, `778.3 ms` total / `~146k lines/s`) across `AI4Finance-Foundation/FinRL`, `kernc/backtesting.py`, `polakowo/vectorbt`, and `ranaroussi/quantstats`, confirming genuine real-world look-ahead leaks in official demo notebooks and library utilities.

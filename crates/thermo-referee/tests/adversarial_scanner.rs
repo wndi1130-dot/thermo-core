@@ -205,6 +205,7 @@ p = pl_df.fill_null(strategy="backward")
         critical_count: 2,
         high_count: 0,
         medium_count: 0,
+        skipped_files: Vec::new(),
         findings: vec![
             thermo_referee::Finding {
                 rule_id: "TR003".to_owned(),
@@ -292,6 +293,7 @@ df["b"] = df["close"].bfill()    # noqa: TR003
         critical_count: 1,
         high_count: 0,
         medium_count: 0,
+        skipped_files: Vec::new(),
         findings,
     };
     assert!(report.has_at_or_above(Severity::Critical));
@@ -346,5 +348,93 @@ _metrics = Config(
     assert!(
         findings.is_empty(),
         "real-world field FP patterns must remain clean: {findings:#?}"
+    );
+}
+
+#[test]
+fn multiline_zscore_locals_and_cross_cell_ipynb_context_work() {
+    // Multi-line split full-sample z-score MUST trigger TR004
+    let multiline_leaky = r#"
+mu = df["close"].mean()
+sd = df["close"].std()
+z = (df["close"] - mu) / sd
+"#;
+    let f_ml = scan_python_source("ml_z.py", multiline_leaky, None);
+    assert!(
+        f_ml.iter().any(|f| f.rule_id == "TR004"),
+        "multi-line split z-score must trigger TR004: {f_ml:?}"
+    );
+
+    // Multi-line causal expanding z-score MUST stay clean
+    let multiline_clean = r#"
+mu = df["close"].expanding(60).mean()
+sd = df["close"].expanding(60).std()
+z = (df["close"] - mu) / sd
+"#;
+    assert!(scan_python_source("ml_z_clean.py", multiline_clean, None).is_empty());
+
+    // Cross-cell .ipynb continuity: Cell 1 lags `signal`, Cell 2 multiplies `signal * returns` -> 0 FP!
+    // Cell 3 computes global `mu`/`sd`, Cell 4 divides `(close - mu) / sd` -> TR004 caught across cells!
+    let nb = r#"{
+      "cells": [
+        {"cell_type": "code", "source": ["df['signal'] = raw.shift(1)\n"]},
+        {"cell_type": "code", "source": ["df['pnl'] = df['signal'] * df['returns']\n"]},
+        {"cell_type": "code", "source": ["mu = df['close'].mean()\nsd = df['close'].std()\n"]},
+        {"cell_type": "code", "source": ["z = (df['close'] - mu) / sd\n"]}
+      ]
+    }"#;
+    let Ok((f_nb, _)) = scan_ipynb_source("cross_cell.ipynb", nb) else {
+        panic!("valid ipynb");
+    };
+    assert_eq!(
+        f_nb.len(),
+        1,
+        "expected only cross-cell TR004, no TR006 FP: {f_nb:?}"
+    );
+    assert_eq!(f_nb[0].rule_id, "TR004");
+    assert_eq!(f_nb[0].cell_index, Some(4));
+}
+
+#[test]
+fn opus_audit_scanner_regressions_split_latch_concat_tr006_backfill_and_cut() {
+    // 1. Earlier TimeSeriesSplit MUST NOT mute subsequent unsplit fit_transform or pd.concat([X_train, X_test])!
+    let leaky = r#"
+from sklearn.model_selection import TimeSeriesSplit
+tscv = TimeSeriesSplit(n_splits=5)
+X_scaled = scaler.fit_transform(X_all)
+X_concat = scaler.fit_transform(pd.concat([X_train, X_test]))
+scaler.fit(X_all)
+df["pnl_bad"] = df["signal"] * df["returns"].shift(1)
+df["x"] = df["close"].backfill()
+"#;
+    let f = scan_python_source("opus_leaks.py", leaky, None);
+    let ids: Vec<&str> = f.iter().map(|x| x.rule_id.as_str()).collect();
+    assert_eq!(
+        ids.iter().filter(|&&id| id == "TR004").count(),
+        3,
+        "expected 3 TR004s: {f:?}"
+    );
+    assert!(
+        ids.contains(&"TR006"),
+        "signal * returns.shift(1) must trigger TR006: {f:?}"
+    );
+    assert!(
+        ids.contains(&"TR003"),
+        ".backfill() must trigger TR003: {f:?}"
+    );
+
+    // 2. Clean patterns that Opus identified as FPs must stay clean!
+    let clean = r#"
+sig = raw.shift(1)
+sig = sig.fillna(0.0)
+pnl_ok = sig * returns
+pnl_fwd = signal * returns.shift(-1)
+q_grp = df.groupby("date")["score"].transform(lambda s: pd.qcut(s, 5))
+b_pos = pd.cut(df["val"], [0, 10, 20, 100])
+"#;
+    let fc = scan_python_source("opus_clean.py", clean, None);
+    assert!(
+        fc.is_empty(),
+        "Opus clean regression cases must yield 0 FPs: {fc:#?}"
     );
 }

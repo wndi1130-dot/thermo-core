@@ -160,6 +160,8 @@ pub struct ScanReport {
     pub critical_count: usize,
     pub high_count: usize,
     pub medium_count: usize,
+    #[serde(default)]
+    pub skipped_files: Vec<String>,
     pub findings: Vec<Finding>,
 }
 
@@ -841,6 +843,75 @@ fn stmt_has_train_ident(toks: &[Tok]) -> bool {
     })
 }
 
+/// True ONLY if `args` references a train-scoped identifier AND does NOT mix in test/val/full/concat.
+fn args_strictly_train_scoped(args: &[Tok]) -> bool {
+    if !stmt_has_train_ident(args) {
+        return false;
+    }
+    !args.iter().any(|t| match &t.kind {
+        TokKind::Ident(s) => {
+            let l = s.to_ascii_lowercase();
+            l == "concat"
+                || l == "test"
+                || l.starts_with("test_")
+                || l.ends_with("_test")
+                || l.contains("_test_")
+                || l == "val"
+                || l.starts_with("val_")
+                || l.ends_with("_val")
+                || l == "full"
+                || l.ends_with("_full")
+                || l.ends_with("_all")
+        }
+        _ => false,
+    })
+}
+
+/// True if `pd.cut(x, [0, 10, 20])` or `pd.cut(x, bins=fixed_bins)` provides explicit bin edges.
+fn cut_has_explicit_bins(args: &[Tok]) -> bool {
+    if args.windows(3).any(|w| {
+        is_ident(&w[0], "bins") && is_sym(&w[1], '=') && !matches!(w[2].kind, TokKind::Number(_))
+    }) {
+        return true;
+    }
+    // Check 2nd positional argument (after first top-level comma)
+    let mut depth = 0i32;
+    for (i, t) in args.iter().enumerate() {
+        match t.kind {
+            TokKind::Symbol('(' | '[' | '{') => depth += 1,
+            TokKind::Symbol(')' | ']' | '}') => depth = (depth - 1).max(0),
+            TokKind::Symbol(',') if depth == 0 => {
+                if let Some(next) = args.get(i + 1) {
+                    return matches!(next.kind, TokKind::Symbol('[' | '('));
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn term_has_negative_shift(expr: &[Tok]) -> bool {
+    for i in 0..expr.len() {
+        if i + 2 < expr.len()
+            && is_sym(&expr[i], '.')
+            && is_ident(&expr[i + 1], "shift")
+            && is_sym(&expr[i + 2], '(')
+        {
+            let close = find_matching_paren(expr, i + 2).unwrap_or(expr.len().saturating_sub(1));
+            let args = if i + 3 <= close {
+                &expr[i + 3..close]
+            } else {
+                &expr[0..0]
+            };
+            if has_negative_shift_arg(args) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn is_signal_like(name: &str) -> bool {
     let l = name.to_ascii_lowercase();
     matches!(
@@ -1016,17 +1087,39 @@ fn is_llm_api_call_name(call_name: &str, receiver: Option<&str>) -> bool {
     false
 }
 
+#[derive(Default)]
+struct ScanContext {
+    lagged_vars: HashSet<String>,
+    pipeline_vars: HashSet<String>,
+    global_mean_vars: HashSet<String>,
+    global_std_vars: HashSet<String>,
+    chrono_split_seen: bool,
+    in_loop_context: bool,
+    has_pretraining_guard: bool,
+    has_multiplicity_guard: bool,
+}
+
 /// Scan a single Python source string (either a `.py` file or an `.ipynb` code cell).
 pub fn scan_python_source(
     file_label: &str,
     source: &str,
     cell_index: Option<usize>,
 ) -> Vec<Finding> {
+    let mut ctx = ScanContext::default();
+    scan_python_source_with_ctx(file_label, source, cell_index, &mut ctx)
+}
+
+fn scan_python_source_with_ctx(
+    file_label: &str,
+    source: &str,
+    cell_index: Option<usize>,
+    ctx: &mut ScanContext,
+) -> Vec<Finding> {
     let raw_lines: Vec<&str> = source.lines().collect();
     let (toks, ignores) = tokenize_python(source);
     let stmts = group_statements(toks);
 
-    let has_pretraining_guard = stmts.iter().any(|st| {
+    if stmts.iter().any(|st| {
         !(st.toks.len() == 1 && matches!(st.toks[0].kind, TokKind::Str(_)))
             && !st.toks.iter().any(|t| is_ident(t, "None"))
             && st.toks.iter().any(|t| match &t.kind {
@@ -1038,8 +1131,10 @@ pub fn scan_python_source(
                 }
                 _ => false,
             })
-    });
-    let has_multiplicity_guard = stmts.iter().any(|st| {
+    }) {
+        ctx.has_pretraining_guard = true;
+    }
+    if stmts.iter().any(|st| {
         !(st.toks.len() == 1 && matches!(st.toks[0].kind, TokKind::Str(_)))
             && st.toks.iter().any(|t| match &t.kind {
                 TokKind::Ident(s) => {
@@ -1055,13 +1150,13 @@ pub fn scan_python_source(
                 }
                 _ => false,
             })
-    });
+    }) {
+        ctx.has_multiplicity_guard = true;
+    }
 
     let mut findings = Vec::new();
-    let mut lagged_vars: HashSet<String> = HashSet::new();
-    let mut pipeline_vars: HashSet<String> = HashSet::new();
-    let mut chrono_split_seen = false;
-    let mut in_loop_context = false;
+    let has_pretraining_guard = ctx.has_pretraining_guard;
+    let has_multiplicity_guard = ctx.has_multiplicity_guard;
 
     for stmt in &stmts {
         let ts = &stmt.toks;
@@ -1074,7 +1169,7 @@ pub fn scan_python_source(
         let stmt_end_line = ts.last().map_or(ts[0].line, |t| t.line);
 
         if is_ident(&ts[0], "for") {
-            in_loop_context = true;
+            ctx.in_loop_context = true;
         }
 
         let assign_pos = find_top_level_assign(ts);
@@ -1082,21 +1177,52 @@ pub fn scan_python_source(
         let rhs = assign_pos.map_or(ts.as_slice(), |p| &ts[p + 1..]);
         let target_lhs = is_target_assignment_lhs(lhs);
 
-        // Update lagged_vars accurately: insert iff top-level RHS shifts positively; evict on unshifted overwrite!
+        // Update lagged_vars accurately: insert on top-level positive shift; preserve across safe
+        // elementwise post-processing (`sig = sig.fillna(0)` / `.clip()` / `.astype()` / `.replace()`),
+        // and evict on any other unshifted overwrite!
         if let Some(var_key) = extract_lhs_var_key(lhs) {
-            if top_level_has_positive_shift(rhs) {
-                lagged_vars.insert(var_key);
+            let safe_self_postproc = ctx.lagged_vars.contains(&var_key)
+                && rhs.iter().any(|t| match &t.kind {
+                    TokKind::Ident(s) | TokKind::Str(s) => s.to_ascii_lowercase() == var_key,
+                    _ => false,
+                })
+                && rhs.windows(2).any(|w| {
+                    is_sym(&w[0], '.')
+                        && matches!(
+                            &w[1].kind,
+                            TokKind::Ident(m) if matches!(m.as_str(), "fillna" | "clip" | "astype" | "replace" | "round" | "ffill")
+                        )
+                });
+            if top_level_has_positive_shift(rhs) || safe_self_postproc {
+                ctx.lagged_vars.insert(var_key.clone());
             } else {
-                lagged_vars.remove(&var_key);
+                ctx.lagged_vars.remove(&var_key);
             }
-        }
-        // Track variables explicitly bound to sklearn `Pipeline(...)`
-        if let Some(var_key) = extract_lhs_var_key(lhs)
-            && rhs
+            // Track multi-line full-sample mean/std locals (evict cleanly if reassigned with causal window!)
+            let rhs_has_mean = rhs
+                .windows(2)
+                .any(|w| is_sym(&w[0], '.') && is_ident(&w[1], "mean"));
+            let rhs_has_std = rhs
+                .windows(2)
+                .any(|w| is_sym(&w[0], '.') && is_ident(&w[1], "std"));
+            let causal_or_train = stmt_has_causal_window(rhs) || args_strictly_train_scoped(rhs);
+            if rhs_has_mean && !rhs_has_std && !causal_or_train {
+                ctx.global_mean_vars.insert(var_key.clone());
+            } else {
+                ctx.global_mean_vars.remove(&var_key);
+            }
+            if rhs_has_std && !rhs_has_mean && !causal_or_train {
+                ctx.global_std_vars.insert(var_key.clone());
+            } else {
+                ctx.global_std_vars.remove(&var_key);
+            }
+            // Track variables explicitly bound to sklearn `Pipeline(...)`
+            if rhs
                 .iter()
                 .any(|t| is_ident(t, "Pipeline") || is_ident(t, "make_pipeline"))
-        {
-            pipeline_vars.insert(var_key);
+            {
+                ctx.pipeline_vars.insert(var_key);
+            }
         }
 
         // Unified scan of BOTH method calls (`obj.call(...)`) and free calls (`call(...)`)
@@ -1137,13 +1263,19 @@ pub fn scan_python_source(
             if call_name == "TimeSeriesSplit"
                 || (call_name == "train_test_split" && has_kwarg_bool(args, "shuffle", "False"))
             {
-                chrono_split_seen = true;
+                ctx.chrono_split_seen = true;
             }
 
             // TR001: Negative shift/pct_change/diff or Polars lead
+            // Exempt explicit target LHS (`y = ...`) AND valid forward-return PnL attribution (`signal * returns.shift(-1)`)
+            let is_fwd_return_pnl = call_name == "shift"
+                && ts.iter().any(|t| is_sym(t, '*'))
+                && extract_signal_name(rhs).is_some()
+                && receiver.is_some_and(is_return_like);
             if is_method
                 && matches!(call_name, "shift" | "pct_change" | "diff")
                 && !target_lhs
+                && !is_fwd_return_pnl
                 && has_negative_shift_arg(args)
             {
                 push_finding(
@@ -1192,8 +1324,8 @@ pub fn scan_python_source(
                 );
             }
 
-            // TR003: Backward fill / Polars fill_null(strategy="backward") / non-causal interpolate
-            if is_method && matches!(call_name, "bfill" | "backward_fill") {
+            // TR003: Backward fill / `.backfill()` / Polars fill_null(strategy="backward") / non-causal interpolate
+            if is_method && matches!(call_name, "bfill" | "backfill" | "backward_fill") {
                 push_finding(
                     &mut findings,
                     &ignores,
@@ -1264,13 +1396,15 @@ pub fn scan_python_source(
                 }
             }
 
-            // TR004: Global fit_transform / qcut / cut / full-series rank
+            // TR004: Global fit_transform / scaler.fit / qcut / cut / full-series rank
+            // Note: we intentionally do NOT mute TR004 globally after an earlier split (a file can
+            // still leak by scaling an unsplit matrix before CV or in a later cell!).
             if is_method && call_name == "fit_transform" {
                 let is_pipe_recv = receiver.is_some_and(|r| {
                     let rl = r.to_ascii_lowercase();
-                    pipeline_vars.contains(&rl) || rl.contains("pipe")
+                    ctx.pipeline_vars.contains(&rl) || rl.contains("pipe")
                 });
-                if !chrono_split_seen && !stmt_has_train_ident(args) && !is_pipe_recv {
+                if !args_strictly_train_scoped(args) && !is_pipe_recv {
                     push_finding(
                         &mut findings,
                         &ignores,
@@ -1281,11 +1415,39 @@ pub fn scan_python_source(
                         call_line,
                         call_col,
                         stmt_end_line,
-                        "`.fit_transform()` called on unsplit data before a chronological split leaks future statistics".to_owned(),
+                        "`.fit_transform()` called on unsplit data leaks future statistics into training/earlier bars".to_owned(),
                     );
                 }
             }
-            if call_name == "qcut" && !stmt_has_causal_window(ts) && !stmt_has_train_ident(args) {
+            if is_method && call_name == "fit" {
+                let is_scaler_recv = receiver.is_some_and(|r| {
+                    let rl = r.to_ascii_lowercase();
+                    rl.contains("scaler")
+                        || rl.contains("imputer")
+                        || rl.contains("normalizer")
+                        || rl.contains("pca")
+                        || rl.contains("quantile")
+                });
+                if is_scaler_recv && !args.is_empty() && !args_strictly_train_scoped(args) {
+                    push_finding(
+                        &mut findings,
+                        &ignores,
+                        file_label,
+                        cell_index,
+                        &raw_lines,
+                        "TR004",
+                        call_line,
+                        call_col,
+                        stmt_end_line,
+                        "Scaler/transformer `.fit()` called on unsplit data leaks future statistics".to_owned(),
+                    );
+                }
+            }
+            if call_name == "qcut"
+                && !stmt_has_causal_window(ts)
+                && !args_strictly_train_scoped(args)
+                && !ts.iter().any(|t| is_ident(t, "groupby"))
+            {
                 push_finding(
                     &mut findings,
                     &ignores,
@@ -1302,12 +1464,9 @@ pub fn scan_python_source(
             }
             if call_name == "cut"
                 && !stmt_has_causal_window(ts)
-                && !stmt_has_train_ident(args)
-                && !args.windows(3).any(|w| {
-                    is_ident(&w[0], "bins")
-                        && is_sym(&w[1], '=')
-                        && !matches!(w[2].kind, TokKind::Number(_))
-                })
+                && !args_strictly_train_scoped(args)
+                && !ts.iter().any(|t| is_ident(t, "groupby"))
+                && !cut_has_explicit_bins(args)
             {
                 push_finding(
                     &mut findings,
@@ -1515,10 +1674,16 @@ pub fn scan_python_source(
         // Excludes dict/Config definitions, scalar Sharpe formulas, and PyTorch RL minibatch `advantages` normalization.
         let has_mean = ts
             .windows(2)
-            .any(|w| is_sym(&w[0], '.') && is_ident(&w[1], "mean"));
+            .any(|w| is_sym(&w[0], '.') && is_ident(&w[1], "mean"))
+            || rhs.iter().any(|t| {
+                matches!(&t.kind, TokKind::Ident(s) if ctx.global_mean_vars.contains(&s.to_ascii_lowercase()))
+            });
         let has_std = ts
             .windows(2)
-            .any(|w| is_sym(&w[0], '.') && is_ident(&w[1], "std"));
+            .any(|w| is_sym(&w[0], '.') && is_ident(&w[1], "std"))
+            || rhs.iter().any(|t| {
+                matches!(&t.kind, TokKind::Ident(s) if ctx.global_std_vars.contains(&s.to_ascii_lowercase()))
+            });
         let has_sub = ts.iter().any(|t| is_sym(t, '-'));
         let has_top_level_div = {
             let mut d = 0i32;
@@ -1551,8 +1716,7 @@ pub fn scan_python_source(
             && has_top_level_div
             && !is_rl_minibatch_norm
             && !stmt_has_causal_window(ts)
-            && !stmt_has_train_ident(ts)
-            && !chrono_split_seen
+            && !args_strictly_train_scoped(rhs)
         {
             let is_sharpe_calc = lhs.iter().any(|t| match &t.kind {
                 TokKind::Ident(s) | TokKind::Str(s) => {
@@ -1593,25 +1757,29 @@ pub fn scan_python_source(
             let left_term = extract_left_mul_term(rhs, mi);
             let right_term = extract_right_mul_term(rhs, mi);
 
-            if top_level_has_positive_shift(left_term) || top_level_has_positive_shift(right_term) {
-                continue;
-            }
-
             let left_sig = extract_signal_name(left_term);
             let right_ret = has_return_ref(right_term);
             let right_sig = extract_signal_name(right_term);
             let left_ret = has_return_ref(left_term);
 
-            let offending_sig = if let (Some(sig), true) = (&left_sig, right_ret) {
-                Some(sig.as_str())
-            } else if let (Some(sig), true) = (&right_sig, left_ret) {
-                Some(sig.as_str())
-            } else {
-                None
-            };
+            // Only suppress TR006 if the SIGNAL operand itself is shifted positively OR the RETURN
+            // operand is shifted negatively (`signal * returns.shift(-1)` = next-bar return attribution).
+            // Never suppress `signal * returns.shift(1)`!
+            let (offending_sig, sig_term, ret_term) =
+                if let (Some(sig), true) = (&left_sig, right_ret) {
+                    (Some(sig.as_str()), left_term, right_term)
+                } else if let (Some(sig), true) = (&right_sig, left_ret) {
+                    (Some(sig.as_str()), right_term, left_term)
+                } else {
+                    (None, &rhs[0..0], &rhs[0..0])
+                };
+
+            if top_level_has_positive_shift(sig_term) || term_has_negative_shift(ret_term) {
+                continue;
+            }
 
             if let Some(sig_name) = offending_sig
-                && !lagged_vars.contains(sig_name)
+                && !ctx.lagged_vars.contains(sig_name)
             {
                 push_finding(
                     &mut findings,
@@ -1633,7 +1801,7 @@ pub fn scan_python_source(
 
         // TR012: Uncorrected grid selection (`max(sharpes)` / `idxmax()` after loop OR generator `max(sharpe(w) for w in ...)`)
         let has_gen_for = ts.iter().any(|t| is_ident(t, "for"));
-        if (in_loop_context || has_gen_for) && !has_multiplicity_guard {
+        if (ctx.in_loop_context || has_gen_for) && !has_multiplicity_guard {
             let picks_best_sharpe = ts.iter().enumerate().any(|(idx, t)| {
                 if !matches!(&t.kind, TokKind::Ident(s) if matches!(s.as_str(), "idxmax" | "argmax" | "max"))
                 {
@@ -1759,6 +1927,7 @@ pub fn scan_ipynb_source(
     };
     let mut all = Vec::new();
     let mut total_lines = 0usize;
+    let mut ctx = ScanContext::default();
     for (idx, cell) in cells.iter().enumerate() {
         if cell.get("cell_type").and_then(Value::as_str) != Some("code") {
             continue;
@@ -1797,7 +1966,8 @@ pub fn scan_ipynb_source(
             .collect::<Vec<_>>()
             .join("\n");
         total_lines = total_lines.saturating_add(sanitized.lines().count());
-        let mut cell_findings = scan_python_source(file_label, &sanitized, Some(idx + 1));
+        let mut cell_findings =
+            scan_python_source_with_ctx(file_label, &sanitized, Some(idx + 1), &mut ctx);
         all.append(&mut cell_findings);
     }
     Ok((all, total_lines))
@@ -1852,6 +2022,7 @@ fn collect_target_files(
                     | "venv"
                     | ".mypy_cache"
                     | ".ruff_cache"
+                    | ".ipynb_checkpoints"
             ) || (!include_tests && is_test_path(&p, true))
             {
                 continue;
@@ -1881,21 +2052,33 @@ pub fn scan_path_with_options(path: &Path, include_tests: bool) -> Result<ScanRe
     files.sort();
 
     let mut findings = Vec::new();
+    let mut skipped_files = Vec::new();
     let mut lines_scanned = 0usize;
+    let mut files_scanned = 0usize;
 
     for f in &files {
         let label = f.to_string_lossy().replace('\\', "/");
-        let raw =
-            fs::read_to_string(f).map_err(|e| format!("failed to read '{}': {e}", f.display()))?;
+        let Ok(raw) = fs::read_to_string(f) else {
+            skipped_files.push(format!("{label} (unreadable or non-UTF-8)"));
+            continue;
+        };
         let is_ipynb = f
             .extension()
             .and_then(|s| s.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("ipynb"));
         if is_ipynb {
-            let (mut cf, lns) = scan_ipynb_source(&label, &raw)?;
-            lines_scanned = lines_scanned.saturating_add(lns);
-            findings.append(&mut cf);
+            match scan_ipynb_source(&label, &raw) {
+                Ok((mut cf, lns)) => {
+                    files_scanned = files_scanned.saturating_add(1);
+                    lines_scanned = lines_scanned.saturating_add(lns);
+                    findings.append(&mut cf);
+                }
+                Err(e) => {
+                    skipped_files.push(format!("{label} ({e})"));
+                }
+            }
         } else {
+            files_scanned = files_scanned.saturating_add(1);
             lines_scanned = lines_scanned.saturating_add(raw.lines().count());
             let mut cf = scan_python_source(&label, &raw, None);
             findings.append(&mut cf);
@@ -1916,12 +2099,13 @@ pub fn scan_path_with_options(path: &Path, include_tests: bool) -> Result<ScanRe
         .count();
 
     Ok(ScanReport {
-        files_scanned: files.len(),
+        files_scanned,
         lines_scanned,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         critical_count,
         high_count,
         medium_count,
+        skipped_files,
         findings,
     })
 }

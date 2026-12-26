@@ -31,6 +31,7 @@ pub enum NodeKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlanNode {
     pub id: String,
     pub kind: NodeKind,
@@ -55,6 +56,7 @@ pub struct PlanNode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlanGraph {
     pub schema_version: String,
     pub plan_id: String,
@@ -105,30 +107,19 @@ enum NodeAvail {
     },
 }
 
+/// Canonical, field-tagged SHA-256 certificate covering the ENTIRE graph topology, node kinds,
+/// all timestamps, latencies, vintages, content hashes, parent edges, and decision cutoffs.
 fn sha256_certificate(plan: &PlanGraph, checked_decisions: usize, min_slack_ms: i64) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(plan.schema_version.as_bytes());
-    hasher.update(b"|");
-    hasher.update(plan.plan_id.as_bytes());
-    hasher.update(b"|");
+    hasher.update(b"thermo-referee.cert.v2|");
     hasher.update(checked_decisions.to_le_bytes());
+    hasher.update(b"|");
     hasher.update(min_slack_ms.to_le_bytes());
-    for n in &plan.nodes {
-        hasher.update(n.id.as_bytes());
-        hasher.update(b":");
-        if let Some(rel) = n.release_time_utc {
-            hasher.update(rel.timestamp_millis().to_le_bytes());
-        }
-        if let Some(rec) = n.receipt_time_utc {
-            hasher.update(rec.timestamp_millis().to_le_bytes());
-        }
-        if let Some(cut) = n.decision_cutoff_utc {
-            hasher.update(cut.timestamp_millis().to_le_bytes());
-        }
-        if let Some(v) = &n.vintage_id {
-            hasher.update(v.as_bytes());
-        }
-        hasher.update(b";");
+    hasher.update(b"|");
+    if let Ok(canon) = serde_json::to_vec(plan) {
+        hasher.update((canon.len() as u64).to_le_bytes());
+        hasher.update(b"|");
+        hasher.update(canon);
     }
     hex::encode(hasher.finalize())
 }
@@ -205,6 +196,16 @@ fn evaluate_single_node(
             node.id, node.processing_latency_ms
         )));
     }
+    if let (Some(ev), Some(rel)) = (node.event_time_utc, node.release_time_utc)
+        && rel < ev
+    {
+        return Err(RefereeError::InvalidGraph(format!(
+            "node '{}' has release_time_utc ({}) earlier than event_time_utc ({})",
+            node.id,
+            rel.to_rfc3339(),
+            ev.to_rfc3339()
+        )));
+    }
 
     // 1. Propagate any unknown upstream provenance first.
     for &p in parent_indices {
@@ -242,11 +243,11 @@ fn evaluate_single_node(
             }
         }
         NodeKind::PretrainedModel => {
-            if node.opaque_pretraining_cutoff_utc.is_none() && node.release_time_utc.is_none() {
+            if node.release_time_utc.is_none() || node.opaque_pretraining_cutoff_utc.is_none() {
                 return Ok(NodeAvail::Unknown {
                     root_node: idx,
                     reason: format!(
-                        "pretrained model '{}' has opaque/missing pretraining_cutoff_utc; cannot certify PiT",
+                        "pretrained model '{}' requires both release_time_utc and opaque_pretraining_cutoff_utc to certify PiT",
                         node.id
                     ),
                     via_parent: None,
@@ -330,7 +331,18 @@ fn evaluate_single_node(
         });
     };
 
-    let avail = base_ts + Duration::milliseconds(node.processing_latency_ms);
+    let Some(lat_dur) = Duration::try_milliseconds(node.processing_latency_ms) else {
+        return Err(RefereeError::InvalidGraph(format!(
+            "node '{}' processing_latency_ms ({}) overflows chrono::Duration",
+            node.id, node.processing_latency_ms
+        )));
+    };
+    let Some(avail) = base_ts.checked_add_signed(lat_dur) else {
+        return Err(RefereeError::InvalidGraph(format!(
+            "node '{}' timestamp + processing_latency_ms overflows DateTime<Utc>",
+            node.id
+        )));
+    };
     Ok(NodeAvail::Known {
         avail,
         critical_parent: crit_parent,

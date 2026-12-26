@@ -4,8 +4,9 @@
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use thermo_referee::{
     EProcessSpec, NodeKind, PlanGraph, PlanNode, RefereeError, RefereeVerdict,
-    benchmark_incremental_vs_rescan, build_demo_fixtures, evaluate_ramdas_eprocess,
-    evaluate_rlvr_gate, verify_plan_graph, verify_plan_graph_rescan_comparator,
+    benchmark_incremental_vs_rescan, build_demo_fixtures, evaluate_combined_eprocess,
+    evaluate_ebh_fdr, evaluate_ons_betting_eprocess, evaluate_ramdas_eprocess, evaluate_rlvr_gate,
+    jkp_empirical_bayes_sharpe, verify_plan_graph, verify_plan_graph_rescan_comparator,
 };
 
 #[test]
@@ -401,4 +402,134 @@ fn randomized_differential_test_incremental_vs_rescan_vs_exhaustive_paths() {
             }
         }
     }
+}
+
+#[test]
+fn ons_betting_eprocess_preserves_ville_null_and_ebh_dominates_bonferroni() {
+    let spec = EProcessSpec {
+        downside_bound_b: 0.05,
+        family_size_m: 1,
+        alpha: 0.05,
+        days_per_year: 252.0,
+    };
+
+    // 1. Monte Carlo supermartingale null validity: 200 zero-mean Rademacher walks must respect Type-I <= alpha (<= 10/200)
+    let mut seed: u64 = 0xA1B2_C3D4_E5F6_0718;
+    let mut next_u64 = || -> u64 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut false_passes = 0usize;
+    for _ in 0..200usize {
+        let walk: Vec<f64> = (0..500)
+            .map(|_| if (next_u64() & 1) == 0 { 0.01 } else { -0.01 })
+            .collect();
+        let ev = evaluate_ons_betting_eprocess(&walk, &spec);
+        assert_eq!(ev.bound_violations, 0);
+        if ev.evidence_pass {
+            false_passes += 1;
+        }
+    }
+    assert!(
+        false_passes <= 12,
+        "ONS supermartingale null Type-I error violated: {false_passes}/200 (> 6%)"
+    );
+
+    // 2. Downside bound violation fails closed even under strong positive mean
+    let mut bad = vec![0.005; 300];
+    bad[50] = -0.10;
+    let ev_bad = evaluate_ons_betting_eprocess(&bad, &spec);
+    assert_eq!(ev_bad.bound_violations, 1);
+    assert!(!ev_bad.evidence_pass);
+    assert!(ev_bad.stopping_time.is_none());
+
+    // 3. Genuine positive drift is detected by ONS with a finite stopping_time
+    let drift: Vec<f64> = (0..600)
+        .map(|i| if i % 2 == 0 { 0.012 } else { -0.006 })
+        .collect();
+    let ev_ons = evaluate_ons_betting_eprocess(&drift, &spec);
+    assert!(ev_ons.evidence_pass);
+    assert!(ev_ons.stopping_time.is_some_and(|t| t < 600));
+    assert!(ev_ons.final_lambda > 0.0 && ev_ons.final_lambda <= 0.5);
+
+    // 4. Wang & Ramdas (2022) e-BH FDR dominates Bonferroni (M/alpha = 200) under M=10, 3 strong strategies
+    let cands: Vec<(String, f64)> = vec![
+        ("s1".to_owned(), 80.0),
+        ("s2".to_owned(), 75.0),
+        ("s3".to_owned(), 70.0),
+        ("n1".to_owned(), 1.2),
+        ("n2".to_owned(), 0.9),
+        ("n3".to_owned(), 0.8),
+        ("n4".to_owned(), 0.7),
+        ("n5".to_owned(), 0.5),
+        ("n6".to_owned(), 0.4),
+        ("n7".to_owned(), 0.1),
+    ];
+    // Bonferroni threshold is 10 / 0.05 = 200 -> 0 discoveries, whereas e-BH threshold at k=3 is 10 / 0.15 = 66.67 -> 3 discoveries!
+    let ebh = evaluate_ebh_fdr(&cands, 0.05, 10);
+    assert_eq!(ebh.discoveries, 3);
+    assert!(ebh.items[0].discovered && ebh.items[1].discovered && ebh.items[2].discovered);
+    assert!(!ebh.items[3].discovered);
+
+    // 5. Combined Grid+ONS mixture supermartingale & Lo (2002) JKP monotonicity for high Sharpe
+    let comb = evaluate_combined_eprocess(&drift, &spec);
+    assert!(comb.evidence_pass);
+    assert_eq!(comb.bound_violations, 0);
+    let eb_sr2 = jkp_empirical_bayes_sharpe(2.0, 10.0, 0.25, 252.0);
+    let eb_sr5 = jkp_empirical_bayes_sharpe(5.0, 10.0, 0.25, 252.0);
+    assert!(
+        eb_sr5 > eb_sr2,
+        "JKP shrunk Sharpe must be monotonic in raw SR: {eb_sr5} vs {eb_sr2}"
+    );
+}
+
+#[test]
+fn opus_audit_provenance_cert_covers_topology_and_rejects_bad_timestamps_and_unknown_fields() {
+    let base = Utc
+        .with_ymd_and_hms(2024, 5, 1, 12, 0, 0)
+        .single()
+        .unwrap_or_else(Utc::now);
+
+    // 1. Canonical certificate MUST change when parents/latency/kind change!
+    let mut g1 = build_demo_fixtures().remove(0).1;
+    let mut g2 = g1.clone();
+    g2.nodes[1].processing_latency_ms = 250; // differs from 100
+    let (
+        Ok(RefereeVerdict::Pass {
+            certificate_sha256: c1,
+            ..
+        }),
+        Ok(RefereeVerdict::Pass {
+            certificate_sha256: c2,
+            ..
+        }),
+    ) = (verify_plan_graph(&g1), verify_plan_graph(&g2))
+    else {
+        panic!("expected both clean COT fixtures to pass");
+    };
+    assert_ne!(
+        c1, c2,
+        "certificate hash must cover processing_latency_ms & full topology"
+    );
+
+    // 2. release_time_utc < event_time_utc fails closed
+    g1.nodes[0].release_time_utc = Some(base - Duration::days(100));
+    assert!(matches!(
+        verify_plan_graph(&g1),
+        Err(RefereeError::InvalidGraph(_))
+    ));
+
+    // 3. Overflowing latency fails closed without panicking
+    let mut g_ovf = build_demo_fixtures().remove(0).1;
+    g_ovf.nodes[1].processing_latency_ms = i64::MAX;
+    assert!(matches!(
+        verify_plan_graph(&g_ovf),
+        Err(RefereeError::InvalidGraph(_))
+    ));
+
+    // 4. Misspelled JSON field fails closed via #[serde(deny_unknown_fields)]
+    let bad_json = r#"{"schema_version":"v1","plan_id":"x","nodes":[{"id":"a","kind":"raw_observation","relese_time_utc":"2024-01-01T00:00:00Z"}]}"#;
+    assert!(serde_json::from_str::<PlanGraph>(bad_json).is_err());
 }

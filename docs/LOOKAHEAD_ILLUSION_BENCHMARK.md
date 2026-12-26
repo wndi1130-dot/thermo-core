@@ -41,8 +41,9 @@ $$G = \mathbb{1}\left\{\text{StaticScanClean} \;\wedge\; \text{PiT\_DAG\_Pass} \
 
 ### Key Takeaways
 - **Every leaky trap inflated Sharpe (`+0.33` to `+9.13`)**: 4 of 6 bypassed the Ramdas (2023) `MaxE >= 20` gate despite `0` downside-bound violations (`b = 0.12`), and all 4 collapsed to `MaxE <= 1.17` once the single leak was fixed.
-- **`thermo-referee scan` caught `6 / 6` leaky scripts (`100%` recall) and flagged `0 / 6` PiT fixed scripts (`0.0%` false-positive rate)** in single-digit milliseconds (`~3–5 ms` across all 12 files on Windows).
-- **Self-Contained 100-File In-Memory Corpus Test** (`crates/thermo-referee/tests/adversarial_scanner.rs`, 50 leaky + 50 clean): **`TP = 50, FP = 0` (`100.0%` Precision, `100.0%` Recall)** verified automatically in `cargo test`.
+- **`thermo-referee scan` caught `6 / 6` leaky scripts and flagged `0 / 6` PiT fixed scripts** in single-digit milliseconds across all 12 files (`examples/lookahead_illusion/`).
+- **Important statistical caveat**: Observing zero violations `D_t >= -b` on a finite sample does not prove the true return distribution is bounded below by `-b` (rare left-tail shocks worse than `-b` violate the supermartingale hypothesis). When feeding e-values into `thermo-referee ebh` (Wang & Ramdas 2022 `e-BH` FDR), pass valid e-values (`final_e_value` at a fixed horizon or calibrated running maximum), never unadjusted `max_e_value`.
+- **Two-layer complementarity (`scan` + `probe_causality`)**: Running the black-box prefix-invariance oracle (`python/thermo_pit.py::probe_causality`) on all 12 real-data scripts detects multi-bar leaks (`02_centered_ma`, `03_full_sample_zscore`, `05_survivorship_topk`, `06_macro_asof_forward`) without reading source code while passing all 6 PiT scripts; same-bar execution (`01_unlagged_close`) is $\mathcal{F}_t$-measurable in PnL space and is caught by static rule `TR006` (or by probing pre-shift signals).
 
 ---
 
